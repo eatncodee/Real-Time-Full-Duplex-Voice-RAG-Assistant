@@ -78,3 +78,28 @@ Both gave identical text, so **`saaras:v3` is the default**. Connecting takes ~2
 Known flake: in one of ~15 long-clip runs, the final text came back **empty after 3.4 s**. It didn't happen again in 14 more runs. The session layer must treat an empty transcript as "no speech, keep listening", and the per-turn metrics (Phase 6) will show how often it happens. If it recurs, falling back to the batch REST call for that turn is the option.
 
 Checks: `tests/voice/test_sarvam_stream.py` (8 tests, against a local fake Sarvam WebSocket server): audio framing and headers, flush → text, the timeout path, no flush without audio, text that arrived early, server errors, connect failure, idempotent close, missing key.
+
+## 2026-12-12 — Phase 1: streaming Cartesia TTS and fakes
+
+`app/voice/tts/base.py` (the `SpeechSynthesizer` / `Reply` protocols), `app/voice/tts/cartesia_stream.py`, `app/voice/fakes.py`.
+
+First we probed the live API with the Cartesia SDK (3.0.2):
+- `flush_id` on chunks starts at **0** and goes up by one per flush. With `flush=True` on each push, it is the sentence index. That's the hook for barge-in history.
+- First audio arrived ~110–120 ms after the first push, with or without flush.
+- **Cold first connect: 5.3 s** (once); warm connects ~130–280 ms. The synthesizer connects once per call, before the first reply.
+
+Design: one WebSocket per call, **one Cartesia context per reply**, each sentence pushed with `continue=True` and `flush=True`, output `pcm_s16le` @ 24 kHz. `cancel()` sends Cartesia's cancel request and makes `chunks()` return at once.
+Improvements on Trovex: one context per reply instead of a fresh context per sentence (Trovex loses intonation between sentences), and a typed event loop instead of guessing at the SDK's message shapes.
+
+Live run (`latency_tests/tts_stream_latency.py`, 3 sentences pushed 300 ms apart, 2 runs):
+- first audio per reply: 128, 395, 154, 127, 159, 120 ms (an earlier run: 193, 123, 173 ms)
+- cancel 300 ms after first audio: the stream stopped **2 ms** after `cancel()`, and only segment 0 had any audio
+- in those 300 ms Cartesia had already sent **2.9 s** of audio. Generation runs far ahead of playback, so barge-in (Phase 5) must also clear audio queued on the track.
+
+Sample of the first reply (for listening): written to the path passed to the script; not committed.
+
+Checks:
+- `tests/voice/test_cartesia_stream.py` (8 tests, local fake Cartesia WebSocket via the SDK's `websocket_base_url`): segment indices, request shape (format, continue/flush, one context per reply, final `continue=False`), auth header, a new context per reply, cancel stops the stream and sends `{"cancel": true}`, timeout only while text is waiting, server error, misuse.
+- `tests/voice/test_fakes.py` (3 tests).
+
+Test suite: `uv run pytest` → 33 passed. Pinned `asyncio_default_fixture_loop_scope = "function"` to silence pytest-asyncio's warning. The other two warnings are deprecations inside anyio/chromadb/google-genai.
