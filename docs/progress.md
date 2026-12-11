@@ -140,3 +140,13 @@ Live after the fix (`latency_tests/stt_stream_latency.py <wav> 20 saaras:v3 <sil
 In the live pipeline there's always silence before our VAD ends the turn, so the transcript is effectively ready as soon as the turn ends.
 
 Tests: `tests/voice/test_sarvam_stream.py` now scripts the fake server like real Sarvam (START_SPEECH before text, no answer to a flush on silence). It has 12 tests; 7 of them fail on the old code, including trailing silence, the late answer for an earlier segment, normal close, and the failing callback.
+
+### Streaming TTS
+- **Hang (reproduced by the verification agent):** `chunks()` chose its timeout once per wait. If it started waiting while no text was pending, it waited forever, and a later `push()` never armed a timeout. So a stalled or dropped second sentence hung the reply. Now `push()`/`end()` wake the wait, and it re-arms with a timeout.
+- **Silent failure (found while fixing):** after a drop, the SDK reconnects on the next send and forgets every context's queue. A reply caught by that ended with no audio and no error. It now raises `TtsError("…connection was reset…")`.
+- **Wrong error types:** the SDK's `ValueError` (push after end) and websockets errors escaped from `push()`/`end()`. They are now `TtsError`, and `push()` after `end()`/`cancel()` is rejected up front.
+- **Leaks:** a timed-out or abandoned reply left its queue on the connection and Cartesia kept generating. Now the generator is closed and the context cancelled whenever a reply doesn't finish normally.
+- Two concurrent `start()` calls opened two sockets (both providers). Now guarded by a lock.
+
+Live after the fix: first audio 120, 305, 119 ms; cancel stopped the stream in 1 ms.
+Tests: `tests/voice/test_cartesia_stream.py` (15 tests) and the STT concurrent-start test. All 7 new ones fail on the old code.

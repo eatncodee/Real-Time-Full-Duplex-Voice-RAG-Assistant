@@ -60,9 +60,14 @@ class SarvamStreamingRecognizer:
         self._speech_answered = 0  # data segments
         self._segment_arrived = asyncio.Event()
         self._error: SttError | None = None
+        self._connecting = asyncio.Lock()
         self.connect_ms: float | None = None
 
     async def start(self) -> None:
+        async with self._connecting:
+            await self._connect()
+
+    async def _connect(self) -> None:
         if self._ws:
             return
         query = urlencode(

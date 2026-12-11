@@ -67,7 +67,9 @@ close()
 - **one Cartesia context per reply**, every push with `continue=True` (intonation carries across sentences) and `flush=True` (generate now)
 - Cartesia numbers flushes from 0, so `chunk.flush_id` is the **sentence index**. Barge-in uses this to store only the sentences the user actually heard *(planned, Phase 5)*.
 - output `pcm_s16le` @ 24 kHz (the old route used `pcm_f32le` @ 44.1 kHz: 3.7× the bytes)
-- `chunks()` raises `TtsError` if pushed text gets no audio within `chunk_timeout_s` (5 s). Silence while the LLM is still writing is not an error.
+- `chunks()` raises `TtsError` if pushed text gets no audio within `chunk_timeout_s` (5 s). Silence while the LLM is still writing is not an error, and a `push()` during that silence arms the timeout.
+- Every failure is a `TtsError`: Cartesia errors, failed sends, `push()` after `end()`/`cancel()`, and a connection reset. The SDK reconnects on its own after a drop but forgets every context, so a reply caught by a reset fails loudly instead of going silent.
+- A reply that fails, times out, or whose consumer stops early cancels its Cartesia context, so generation stops and the connection doesn't keep its queue.
 
 **Audio runs ahead of playback.** In 300 ms Cartesia produced ~2.9 s of audio. On barge-in, cancelling the reply stops generation, but audio already queued on the LiveKit track must be cleared too (`AudioSource.clear_queue()`) *(Phase 5)*.
 

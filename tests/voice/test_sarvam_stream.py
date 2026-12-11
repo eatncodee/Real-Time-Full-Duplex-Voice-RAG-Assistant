@@ -247,3 +247,14 @@ async def test_close_is_idempotent(sarvam):
 def test_missing_key_fails_fast():
     with pytest.raises(SttError, match="key is missing"):
         sarvam_stream.SarvamStreamingRecognizer("")
+
+
+async def test_concurrent_start_opens_one_connection(sarvam, monkeypatch):
+    connects = []
+    real_connect = sarvam_stream.websockets.connect
+    monkeypatch.setattr(sarvam_stream.websockets, "connect", lambda *a, **k: connects.append(1) or real_connect(*a, **k))
+    await sarvam()
+    recognizer = sarvam_stream.SarvamStreamingRecognizer("k")
+    await asyncio.gather(recognizer.start(), recognizer.start())
+    assert len(connects) == 1
+    await recognizer.close()

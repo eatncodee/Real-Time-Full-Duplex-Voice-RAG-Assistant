@@ -40,17 +40,19 @@ class CartesiaStreamingSynthesizer:
         self._model_id = model_id
         self._chunk_timeout_s = chunk_timeout_s
         self._connection = None
+        self._connecting = asyncio.Lock()
         self.connect_ms: float | None = None
 
     async def start(self) -> None:
-        if self._connection:
-            return
-        started = time.perf_counter()
-        try:
-            self._connection = await self._client.tts.websocket_connect().enter()
-        except Exception as exc:  # noqa: BLE001 - the SDK raises several transport error types
-            raise TtsError(f"Could not connect to Cartesia: {exc}") from exc
-        self.connect_ms = (time.perf_counter() - started) * 1000
+        async with self._connecting:
+            if self._connection:
+                return
+            started = time.perf_counter()
+            try:
+                self._connection = await self._client.tts.websocket_connect().enter()
+            except Exception as exc:  # noqa: BLE001 - the SDK raises several transport error types
+                raise TtsError(f"Could not connect to Cartesia: {exc}") from exc
+            self.connect_ms = (time.perf_counter() - started) * 1000
 
     def new_reply(self) -> "CartesiaReply":
         if not self._connection:
@@ -71,22 +73,33 @@ class CartesiaReply:
         self._pushed = 0
         self._flushed = 0
         self._ended = False
+        self._finished = False
         self._cancelled = asyncio.Event()
+        # Set by push()/end() so a chunks() that was waiting with no timeout arms one.
+        self._input = asyncio.Event()
 
     async def push(self, text: str) -> int:
+        if self._ended or self._cancelled.is_set():
+            raise TtsError("push() after end() or cancel()")
         segment = self._pushed
-        await self._context.push(text, flush=True)
+        await self._send(self._context.push(text, flush=True))
         self._pushed += 1
+        self._input.set()
         return segment
 
     async def end(self) -> None:
+        if self._ended or self._cancelled.is_set():
+            return
         self._ended = True
-        await self._context.no_more_inputs()
+        await self._send(self._context.no_more_inputs())
+        self._input.set()
 
     async def cancel(self) -> None:
         if self._cancelled.is_set():
             return
         self._cancelled.set()
+        if self._finished:
+            return
         try:
             await self._context.cancel()
         except Exception:  # noqa: BLE001 - the reply is being dropped either way
@@ -95,26 +108,32 @@ class CartesiaReply:
     async def chunks(self) -> AsyncIterator[AudioChunk]:
         events = aiter(self._context.receive())
         cancelled = asyncio.create_task(self._cancelled.wait())
+        next_event = asyncio.ensure_future(anext(events))
+        new_input = None
         try:
             while True:
-                next_event = asyncio.ensure_future(anext(events))
+                self._input.clear()
+                new_input = asyncio.create_task(self._input.wait())
                 # Silence is normal while the LLM is still writing; it is a failure only while text is waiting.
                 waiting_for_audio = self._pushed > self._flushed or self._ended
                 done, _ = await asyncio.wait(
-                    {next_event, cancelled},
+                    {next_event, cancelled, new_input},
                     timeout=self._chunk_timeout_s if waiting_for_audio else None,
                     return_when=asyncio.FIRST_COMPLETED,
                 )
+                new_input.cancel()
                 if cancelled in done:
-                    next_event.cancel()
                     return
-                if not done:
-                    next_event.cancel()
+                if next_event not in done:
+                    if new_input in done:
+                        continue  # text arrived: wait again, now with a timeout
                     raise TtsError(f"Cartesia sent nothing for {self._chunk_timeout_s}s")
                 try:
                     event = next_event.result()
                 except StopAsyncIteration:
-                    return
+                    # The SDK reconnects on its own after a drop and forgets every context's queue.
+                    raise TtsError("Cartesia connection was reset; this reply's audio is lost") from None
+                next_event = asyncio.ensure_future(anext(events))
                 if event.type == "chunk" and event.audio:
                     yield AudioChunk(pcm=event.audio, segment=event.flush_id or 0)
                 elif event.type == "flush_done":
@@ -122,6 +141,23 @@ class CartesiaReply:
                 elif event.type == "error":
                     raise TtsError(f"Cartesia error: {getattr(event, 'error', event)}")
                 elif event.type == "done":
+                    self._finished = True
                     return
         finally:
             cancelled.cancel()
+            if new_input:
+                new_input.cancel()
+            next_event.cancel()
+            await asyncio.gather(next_event, return_exceptions=True)
+            await events.aclose()
+            if not self._finished:
+                # Timeout, error or the consumer stopped: stop Cartesia and drop the context's queue from the connection.
+                await self.cancel()
+
+    async def _send(self, request) -> None:
+        try:
+            await request
+        except TtsError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - SDK validation and websockets transport errors alike
+            raise TtsError(f"Cartesia request failed: {exc}") from exc

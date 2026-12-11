@@ -13,12 +13,14 @@ class FakeCartesia:
     """Speaks each transcript as one chunk per word, the way Cartesia's TTS WebSocket replies."""
 
     def __init__(self, mode: str = "normal"):
-        self.mode = mode  # "normal" | "silent" | "error"
+        self.mode = mode  # "normal" | "silent" | "error" | "first-only" | "close-after-first"
         self.requests: list[dict] = []
         self.headers = None
+        self.connections = 0
 
     async def handler(self, ws):
         self.headers = ws.request.headers
+        self.connections += 1
         flushes: dict[str, int] = {}
         async for raw in ws:
             request = json.loads(raw)
@@ -26,8 +28,12 @@ class FakeCartesia:
             context = request["context_id"]
             if request.get("cancel"):
                 continue
-            if self.mode == "silent":
+            answered = sum(1 for r in self.requests if r.get("transcript")) > 1
+            if self.mode == "silent" or (self.mode == "first-only" and answered):
                 continue
+            if self.mode == "close-after-first" and answered:
+                await ws.close()
+                return
             if self.mode == "error":
                 await ws.send(json.dumps({"type": "error", "error": "voice not found", "status_code": 400, "done": True, "context_id": context}))
                 continue
@@ -153,3 +159,94 @@ async def test_new_reply_before_start_fails():
 def test_missing_key_fails_fast():
     with pytest.raises(TtsError, match="key is missing"):
         CartesiaStreamingSynthesizer("")
+
+
+async def test_text_pushed_while_chunks_is_idle_arms_the_timeout(cartesia):
+    # Verification finding: chunks() waited with no timeout and a later push() never armed one,
+    # so a stalled second sentence hung the reply forever.
+    _, synth = await cartesia("first-only", chunk_timeout_s=0.3)
+    reply = synth.new_reply()
+    consumer = asyncio.create_task(collect(reply))
+    await reply.push("First sentence.")
+    await asyncio.sleep(0.1)  # first audio played; chunks() now waits with nothing pending
+    await reply.push("Second sentence.")
+
+    with pytest.raises(TtsError, match="sent nothing"):
+        await asyncio.wait_for(consumer, timeout=2)
+    await synth.close()
+
+
+async def test_connection_dropped_between_sentences_does_not_hang(cartesia):
+    _, synth = await cartesia("close-after-first", chunk_timeout_s=0.3)
+    reply = synth.new_reply()
+    consumer = asyncio.create_task(collect(reply))
+    await reply.push("First sentence.")
+    await asyncio.sleep(0.1)
+    try:
+        await reply.push("Second sentence.")
+    except TtsError:
+        pass  # the send itself may already see the closed socket
+    with pytest.raises(TtsError):
+        await asyncio.wait_for(consumer, timeout=2)
+    await synth.close()
+
+
+async def test_push_after_end_or_cancel_is_a_tts_error(cartesia):
+    # Verification finding: the SDK's ValueError and websockets errors escaped as-is.
+    _, synth = await cartesia()
+    reply = synth.new_reply()
+    await reply.push("One.")
+    await reply.end()
+    with pytest.raises(TtsError, match="after end"):
+        await reply.push("Two.")
+    cancelled = synth.new_reply()
+    await cancelled.cancel()
+    with pytest.raises(TtsError):
+        await cancelled.push("Three.")
+    await synth.close()
+
+
+async def test_a_reply_lost_to_a_reconnect_fails_instead_of_going_silent(cartesia):
+    # The SDK reconnects on the next send after a drop and forgets every context's queue.
+    _, synth = await cartesia()
+    reply = synth.new_reply()
+    await synth._connection._connection.close()
+    await reply.push("Hello.")
+    await reply.end()
+    with pytest.raises(TtsError, match="reset"):
+        await asyncio.wait_for(collect(reply), timeout=2)
+    await synth.close()
+
+
+async def test_a_failed_reply_cancels_its_context_and_frees_its_queue(cartesia):
+    # Verification finding: timed-out replies left their queue on the connection and Cartesia kept generating.
+    fake, synth = await cartesia("silent", chunk_timeout_s=0.2)
+    reply = synth.new_reply()
+    await reply.push("Nobody answers.")
+    with pytest.raises(TtsError):
+        await collect(reply)
+    await asyncio.sleep(0.05)
+    assert fake.requests[-1] == {"cancel": True, "context_id": fake.requests[0]["context_id"]}
+    assert synth._connection._context_queues == {}
+    await synth.close()
+
+
+async def test_a_consumer_that_stops_early_cancels_the_context(cartesia):
+    fake, synth = await cartesia()
+    reply = synth.new_reply()
+    await reply.push("one two three four")
+    stream = reply.chunks()
+    await anext(stream)
+    await stream.aclose()
+    await asyncio.sleep(0.05)
+    assert fake.requests[-1].get("cancel") is True
+    await synth.close()
+
+
+async def test_concurrent_start_opens_one_connection(cartesia):
+    fake, started = await cartesia()
+    fresh = CartesiaStreamingSynthesizer("k", websocket_base_url=str(started._client.websocket_base_url))
+    await asyncio.gather(fresh.start(), fresh.start())
+    assert fake.connections == 2  # one from the fixture, one from fresh
+    await fresh.close()
+    await started.close()
