@@ -103,3 +103,16 @@ Checks:
 - `tests/voice/test_fakes.py` (3 tests).
 
 Test suite: `uv run pytest` → 33 passed. Pinned `asyncio_default_fixture_loop_scope = "function"` to silence pytest-asyncio's warning. The other two warnings are deprecations inside anyio/chromadb/google-genai.
+
+---
+
+## 2026-12-12 — Fixes from the independent review of Phases 0–1
+
+Two independent checks ran on the branch: a verification agent in a fresh context (fuzzing, fake servers, one live run of each latency script) and `/code-review`. Fixes below, one commit each, each with a test that fails on the old code.
+
+### Sentence chunker
+- `**Haan.** Next`, `"hi." Then`, `(see above.) Next` never split, which was common in Gemini's markdown answers. Closing quotes/brackets/markdown are now skipped before looking for the space.
+- Real sentence ends were treated as abbreviations: `No.`, `etc.`, and any number followed by a period (`in 2024.`). Now a list marker only counts at the start of a chunk, and `no.`/`etc.` were removed from the abbreviation list.
+- `U.S.` split wrongly; initials are now recognised.
+- The forced split at `max_words` used `rfind(",")` and could cut `1,000` → `1,` + `000` and `10:30` → `10:` + `30`. It now only uses a clause break followed by a space.
+- Added a 2,000-case random-split test: no text lost or duplicated, no empty or untrimmed chunks.

@@ -10,10 +10,14 @@ Ported from Trovex's createSentenceProcessor, with three changes:
 
 import re
 
-SENTENCE_ENDS = ".!?।\n"
+SENTENCE_ENDS = ".!?।"
 CLAUSE_BREAKS = ",;:"
-ABBREVIATIONS = {"e.g.", "i.e.", "etc.", "vs.", "mr.", "mrs.", "ms.", "dr.", "prof.", "st.", "no."}
-_NUMBERED_ITEM = re.compile(r"^\(?\d+[.)]$")
+# Quotes, brackets and markdown that may close a sentence: `**Yes.** Next` and `"Hi." Then` still split.
+CLOSERS = "\"'”’)]*_`"
+# "no." and "etc." are left out on purpose: they end sentences ("No. He hasn't") more often than not.
+ABBREVIATIONS = {"e.g.", "i.e.", "vs.", "mr.", "mrs.", "ms.", "dr.", "prof.", "st."}
+_INITIALS = re.compile(r"^(?:[a-z]\.){2,}$")  # U.S., a.m.
+_LIST_MARKER = re.compile(r"^\(?\d+[.)]$")
 
 
 class SentenceChunker:
@@ -45,12 +49,13 @@ class SentenceChunker:
         for i, char in enumerate(buffer):
             if char == "\n":
                 return i + 1
-            followed_by_space = i + 1 < len(buffer) and buffer[i + 1].isspace()
-            if char in SENTENCE_ENDS and followed_by_space and not self._is_false_end(buffer[: i + 1]):
-                return i + 1
+            if char in SENTENCE_ENDS:
+                end = _skip_closers(buffer, i + 1)
+                if _space_at(buffer, end) and not self._is_false_end(buffer[: i + 1]):
+                    return end
             if (
                 char in CLAUSE_BREAKS
-                and followed_by_space
+                and _space_at(buffer, i + 1)
                 and not self._emitted_any
                 and _word_count(buffer[: i + 1]) >= self._first_chunk_min_words
             ):
@@ -62,16 +67,32 @@ class SentenceChunker:
     def _forced_boundary(self) -> int:
         words = list(re.finditer(r"\S+", self._buffer))
         limit = words[self._max_words - 1].end()
-        clause = max(self._buffer.rfind(c, 0, limit) for c in CLAUSE_BREAKS)
-        if clause != -1 and _word_count(self._buffer[: clause + 1]) >= self._first_chunk_min_words:
-            return clause + 1
+        # Only a clause break followed by a space, so "1,000" and "10:30" are never cut.
+        clauses = [i for i in range(limit) if self._buffer[i] in CLAUSE_BREAKS and _space_at(self._buffer, i + 1)]
+        if clauses and _word_count(self._buffer[: clauses[-1] + 1]) >= self._first_chunk_min_words:
+            return clauses[-1] + 1
         return limit
 
     @staticmethod
     def _is_false_end(text: str) -> bool:
-        last_word = text.split()[-1].lower() if text.split() else ""
-        return last_word in ABBREVIATIONS or bool(_NUMBERED_ITEM.match(last_word))
+        """text is the buffer up to the punctuation; the buffer starts right after the previous boundary."""
+        words = text.split()
+        if not words:
+            return True
+        last_word = words[-1].lstrip("\"'“‘([*_`").lower()
+        is_list_marker = len(words) == 1 and _LIST_MARKER.match(last_word)
+        return last_word in ABBREVIATIONS or bool(_INITIALS.match(last_word)) or bool(is_list_marker)
 
 
 def _word_count(text: str) -> int:
     return len(text.split())
+
+
+def _skip_closers(text: str, start: int) -> int:
+    while start < len(text) and text[start] in CLOSERS:
+        start += 1
+    return start
+
+
+def _space_at(text: str, index: int) -> bool:
+    return index < len(text) and text[index].isspace()

@@ -21,11 +21,11 @@ No stage waits for a whole utterance, answer or audio file. Each stage starts on
 
 | Rule | Why |
 |---|---|
-| Split after `. ! ? ।` only when **followed by whitespace** | `"3."` + `"14"` arriving in two deltas must not split |
+| Split after `. ! ? ।` only when **followed by whitespace**, skipping closing quotes/brackets/markdown first (`**Yes.** Next`, `"Hi." Then`) | `"3."` + `"14"` arriving in two deltas must not split; Gemini writes markdown |
 | Newline always splits | LLM lists and paragraphs |
-| No split after `e.g.`, `Dr.`, `1.` … | Would produce chunks like "Dr." that sound wrong |
-| **First chunk** may end at `, ; :` once it has ≥ `first_chunk_min_words` (4) words | Faster first audio; later chunks are whole sentences for better prosody |
-| Forced split after `max_words` (25), at the last clause break if there is one | A run-on sentence can't hold up the audio |
+| No split after `e.g.`, `Dr.`, initials like `U.S.`, or a list marker (`1.`) at the start of a chunk | Would produce chunks like "Dr." that sound wrong. `No.`, `etc.` and numbers mid-sentence (`in 2024.`) *do* end sentences |
+| **First chunk** may end at `, ; :` + space once it has ≥ `first_chunk_min_words` (4) words | Faster first audio; later chunks are whole sentences for better prosody |
+| Forced split after `max_words` (25), at the last `, ; :` **followed by a space** if there is one | A run-on sentence can't hold up the audio, and `1,000` / `10:30` are never cut |
 
 `app/voice/text/tts_clean.py` strips markdown, URLs and LaTeX before text reaches TTS.
 
