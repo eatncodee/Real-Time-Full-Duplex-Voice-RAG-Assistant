@@ -8,6 +8,9 @@ Trovex's Sarvam provider:
 - recv  {"type": "events", "data": {"signal_type": "START_SPEECH" | "END_SPEECH"}}
 - recv  {"type": "error", "data": {"error": ..., "code": ...}}
 
+Observed on the live API (docs/progress.md): every `data` segment follows a START_SPEECH, and Sarvam
+does not answer a flush when nothing but silence came after its last segment.
+
 We talk to the socket directly: sarvamai 0.1.27's async client passes `extra_headers`, which the
 installed websockets 16 no longer accepts.
 """
@@ -53,7 +56,8 @@ class SarvamStreamingRecognizer:
         self._reader: asyncio.Task | None = None
         self._segments: list[str] = []
         self._languages: dict[str, int] = {}
-        self._unanswered_audio = False
+        self._speech_started = 0  # START_SPEECH events
+        self._speech_answered = 0  # data segments
         self._segment_arrived = asyncio.Event()
         self._error: SttError | None = None
         self.connect_ms: float | None = None
@@ -86,26 +90,29 @@ class SarvamStreamingRecognizer:
         if self._error:
             raise self._error
         if not self._ws:
-            raise SttError("write() before start()")
+            raise SttError("not connected: write() before start() or after finalize()/close()")
         message = {"audio": {"data": base64.b64encode(pcm).decode(), "sample_rate": str(SAMPLE_RATE), "encoding": "audio/wav"}}
         try:
             await self._ws.send(json.dumps(message))
         except websockets.ConnectionClosed as exc:
             raise SttError(f"Sarvam connection closed: {exc}") from exc
-        self._unanswered_audio = True
 
     async def finalize(self) -> Transcript:
         try:
             if self._error:
                 raise self._error
-            if self._ws and self._unanswered_audio:
-                self._segment_arrived.clear()
-                await self._ws.send(json.dumps({"type": "flush"}))
+            # Only a segment Sarvam has started but not answered can still hold words. A count, not a flag:
+            # a late answer for an earlier segment must not end the wait for the last one. Speech without a
+            # START_SPEECH yet can't be pending here, because finalize() runs after our VAD has heard
+            # 0.5 s+ of silence, longer than Sarvam takes to signal a start.
+            if self._ws and self._segment_open():
                 try:
-                    # Sarvam answers a flush only when there was speech in the buffered audio.
+                    await asyncio.wait_for(self._ws.send(json.dumps({"type": "flush"})), timeout=self._finalize_timeout_s)
                     await asyncio.wait_for(self._wait_until_answered(), timeout=self._finalize_timeout_s)
                 except TimeoutError:
-                    log.info("Sarvam sent no text after flush within %.1fs", self._finalize_timeout_s)
+                    log.info("Sarvam left a segment unanswered %.1fs after flush", self._finalize_timeout_s)
+                except websockets.ConnectionClosed as exc:
+                    raise SttError(f"Sarvam connection closed: {exc}") from exc
             if self._error:
                 raise self._error
             language = max(self._languages, key=self._languages.get) if self._languages else None
@@ -121,8 +128,11 @@ class SarvamStreamingRecognizer:
             ws, self._ws = self._ws, None
             await ws.close()
 
+    def _segment_open(self) -> bool:
+        return self._speech_started > self._speech_answered
+
     async def _wait_until_answered(self) -> None:
-        while self._unanswered_audio and not self._error:
+        while self._segment_open() and not self._error:
             await self._segment_arrived.wait()
             self._segment_arrived.clear()
 
@@ -130,6 +140,8 @@ class SarvamStreamingRecognizer:
         try:
             async for raw in self._ws:
                 self._handle(json.loads(raw))
+            # The loop ends only when Sarvam closes the socket; close() cancels this task before closing it ourselves.
+            self._fail(SttError("Sarvam closed the connection"))
         except websockets.ConnectionClosedError as exc:
             self._fail(SttError(f"Sarvam connection dropped: {exc}"))
         except Exception as exc:  # noqa: BLE001 - surfaced to the caller through finalize()
@@ -145,13 +157,17 @@ class SarvamStreamingRecognizer:
                 if language:
                     self._languages[language] = self._languages.get(language, 0) + len(text)
                 if self.on_partial:
-                    self.on_partial(" ".join(self._segments))
-            self._unanswered_audio = False
+                    try:
+                        self.on_partial(" ".join(self._segments))
+                    except Exception:  # noqa: BLE001 - a caller's callback must not stop transcription
+                        log.exception("on_partial callback failed")
+            self._speech_answered += 1
             self._segment_arrived.set()
         elif kind == "error":
             self._fail(SttError(f"Sarvam error {data.get('code')}: {data.get('error')}"))
         elif kind == "events":
-            log.debug("Sarvam event %s", data.get("signal_type"))
+            if data.get("signal_type") == "START_SPEECH":
+                self._speech_started += 1
 
     def _fail(self, error: SttError) -> None:
         self._error = error

@@ -116,3 +116,27 @@ Two independent checks ran on the branch: a verification agent in a fresh contex
 - `U.S.` split wrongly; initials are now recognised.
 - The forced split at `max_words` used `rfind(",")` and could cut `1,000` → `1,` + `000` and `10:30` → `10:` + `30`. It now only uses a clause break followed by a space.
 - Added a 2,000-case random-split test: no text lost or duplicated, no empty or untrimmed chunks.
+
+### Streaming STT
+First we checked two assumptions on the live API (probe streamed `golden_test_short.wav`, then flushed):
+- every `data` segment follows a `START_SPEECH`; a flush mid-speech gets `END_SPEECH` then `data`;
+- **with 1.5 s of silence after the speech, Sarvam finished the segment on its own and never answered the flush.**
+
+Problems found:
+- **Lost words (two races):** one "unanswered audio" flag meant any `data` message ended the wait. A segment for earlier speech arriving after the last frame (or after the flush) made `finalize()` skip or end the wait and close the socket before the last words came back.
+- **1.5 s wasted per turn:** silent frames after Sarvam's last segment re-set the flag, so `finalize()` flushed and waited the full timeout for an answer Sarvam never sends.
+- **Wrong error type:** a normal close by Sarvam (code 1000) escaped as websockets' `ConnectionClosedOK` instead of `SttError`, and the flush send had no timeout.
+- An exception in `on_partial` stopped the reader. `write()` after `finalize()` said "before start()".
+
+Fix: count `START_SPEECH` vs `data`. Flush and wait only while a started segment is unanswered. The flush send is bounded and turned into `SttError`. A server close becomes `SttError`. Callback errors are logged.
+
+Live after the fix (`latency_tests/stt_stream_latency.py <wav> 20 saaras:v3 <silence_ms>`):
+
+| Clip | + 800 ms silence | no silence |
+|---|---|---|
+| short (5 s) | **40 ms** | 242 ms |
+| long (11.5 s, Hindi) | **38 ms** | 450 ms |
+
+In the live pipeline there's always silence before our VAD ends the turn, so the transcript is effectively ready as soon as the turn ends.
+
+Tests: `tests/voice/test_sarvam_stream.py` now scripts the fake server like real Sarvam (START_SPEECH before text, no answer to a flush on silence). It has 12 tests; 7 of them fail on the old code, including trailing silence, the late answer for an earlier segment, normal close, and the failing callback.

@@ -44,7 +44,8 @@ on_partial(text)   # optional callback with the text so far
 `SarvamStreamingRecognizer` (`sarvam_stream.py`) talks to `wss://api.sarvam.ai/speech-to-text/ws` directly:
 - query: `model=saaras:v3`, `language-code=unknown` (auto-detect), `input_audio_codec=pcm_s16le`, `sample_rate=16000`, `vad_signals=true`, `flush_signal=true`
 - audio message: `{"audio": {"data": base64, "sample_rate": "16000", "encoding": "audio/wav"}}`
-- Sarvam sends a `data` message per finished segment, using its own VAD. `finalize()` sends `{"type": "flush"}` only if audio was sent since the last segment, then waits up to `finalize_timeout_s` (1.5 s).
+- Sarvam sends `START_SPEECH` when a segment begins and a `data` message when it finishes, using its own VAD. `finalize()` counts both: it flushes and waits (up to `finalize_timeout_s`, 1.5 s) only while a started segment has no text yet. Silence after the last segment needs no flush, and Sarvam wouldn't answer one. A late answer for an earlier segment doesn't end the wait for the last one.
+- Speech can't be pending without a `START_SPEECH` yet, because `finalize()` runs after our VAD has heard ≥ 0.5 s of silence, longer than Sarvam takes to signal a start.
 - Language: the language with the most transcribed characters wins.
 - Errors (connect failure, dropped socket, `type: error`) surface as `SttError` from `write()`/`finalize()`.
 
@@ -78,7 +79,7 @@ close()
 
 | Stage | Old route | New block |
 |---|---|---|
-| STT final after end of speech | ~550 ms after turn end (batch REST, grows with length) | 234–420 ms after audio end (`saaras:v3`, streaming) |
+| STT final after end of speech | ~550 ms after turn end (batch REST, grows with length) | **~40 ms** after the turn ends with 0.8 s trailing silence, as in the live pipeline; 240–450 ms if the audio stops right at the last word (`saaras:v3`) |
 | TTS first audio after first sentence | not measured separately | 120–190 ms (occasionally ~400 ms) |
 | STT / TTS connect | per request / per call | ~210–280 ms warm. Pre-warmed so no turn pays it |
 
