@@ -7,8 +7,8 @@ def chunk(content=None, tool_calls=None, finish_reason=None):
     return NS(choices=[NS(delta=NS(content=content, tool_calls=tool_calls), finish_reason=finish_reason)])
 
 
-def tool_call(name, arguments):
-    return NS(id="call_1", function=NS(name=name, arguments=arguments))
+def tool_call(name, arguments, id="call_1"):
+    return NS(id=id, function=NS(name=name, arguments=arguments))
 
 
 class FakeStream:
@@ -90,3 +90,42 @@ async def test_search_results_are_sent_back_as_a_tool_message(monkeypatch):
     assert assistant["tool_calls"][0]["function"] == {"name": "search_documents", "arguments": '{"query": "q"}'}
     assert tool == {"role": "tool", "tool_call_id": "call_1", "content": "Search Results: doc"}
     assert all(m["role"] != "system" for m in followup[1:])
+
+
+
+async def test_parallel_tool_calls_all_run_and_share_one_assistant_message(monkeypatch):
+    # Review finding: each named delta overwrote the previous call, so only the last search ran.
+    first = [
+        chunk(tool_calls=[tool_call("search_documents", '{"query": "education"}', id="call_a")]),
+        chunk(tool_calls=[tool_call("search_documents", '{"query": "leetcode"}', id="call_b")]),
+        chunk(finish_reason="stop"),
+    ]
+    second = [chunk(content="answer")]
+    create, calls = fake_completions([first, second])
+    monkeypatch.setattr(streaming.client.chat.completions, "create", create)
+    searched = []
+    monkeypatch.setattr(streaming, "search_documents", lambda q: searched.append(q) or f"doc about {q}")
+
+    await streaming.stream_rag_response("q", [])
+
+    assert sorted(searched) == ["education", "leetcode"]
+    followup = calls[1]["messages"]
+    assistant = followup[-3]
+    assert [c["id"] for c in assistant["tool_calls"]] == ["call_a", "call_b"]
+    assert followup[-2] == {"role": "tool", "tool_call_id": "call_a", "content": "Search Results: doc about education"}
+    assert followup[-1] == {"role": "tool", "tool_call_id": "call_b", "content": "Search Results: doc about leetcode"}
+
+
+async def test_arguments_split_across_deltas_are_joined(monkeypatch):
+    first = [
+        chunk(tool_calls=[tool_call("search_documents", '{"que')]),
+        chunk(tool_calls=[NS(id=None, function=NS(name=None, arguments='ry": "x"}'))]),
+    ]
+    create, _ = fake_completions([first, [chunk(content="ok")]])
+    monkeypatch.setattr(streaming.client.chat.completions, "create", create)
+    searched = []
+    monkeypatch.setattr(streaming, "search_documents", lambda q: searched.append(q) or "doc")
+
+    await streaming.stream_rag_response("q", [])
+
+    assert searched == ["x"]

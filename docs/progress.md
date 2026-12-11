@@ -150,3 +150,13 @@ Tests: `tests/voice/test_sarvam_stream.py` now scripts the fake server like real
 
 Live after the fix: first audio 120, 305, 119 ms; cancel stopped the stream in 1 ms.
 Tests: `tests/voice/test_cartesia_stream.py` (15 tests) and the STT concurrent-start test. All 7 new ones fail on the old code.
+
+### Parallel tool calls (`app/services/streaming.py`)
+Each delta that carried a function name overwrote the previous call, so with parallel `search_documents` calls only the last one ran. Gemini sends `index=None`, so calls can't be keyed by index. Now a named delta starts a new call and argument-only deltas extend the latest one. All searches run concurrently, and one assistant message carries every call, followed by one `tool` message per call.
+Tests: `tests/test_streaming_tool_calls.py` (5 tests; the parallel-call test fails on the old code).
+Not verified live: the end-to-end run with real Gemini was stopped before it finished, at the user's request.
+
+### Still open after this round
+- Each answer is stored twice in history on the old route (`app/routes/voice.py:125-128`). This predates the branch and is left as is; the new session layer (Phase 4) owns history.
+- Nobody has listened to the TTS audio yet. The same three sentences gave 6.2–10.8 s of audio across runs.
+- Next: Phase 2 (LiveKit transport).

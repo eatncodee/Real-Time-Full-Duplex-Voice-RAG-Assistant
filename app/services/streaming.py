@@ -48,8 +48,6 @@ RULE: Answer directly if it's general knowledge. Only search for specific docume
         function_calls = []
         full_answer = ""
         used_rag = False
-        current_tool_call = None
-        tool_call_args = ""
         
         async for chunk in response:
             delta = chunk.choices[0].delta if chunk.choices else None
@@ -58,19 +56,18 @@ RULE: Answer directly if it's general knowledge. Only search for specific docume
 
             if delta.tool_calls:
                 for tc in delta.tool_calls:
+                    # A delta with a name starts a new call (Gemini sends index=None, so index can't key them);
+                    # argument-only deltas continue the latest one.
                     if tc.function and tc.function.name:
-                        current_tool_call = {
+                        function_calls.append({
                             "id": tc.id,
                             "name": tc.function.name,
                             "arguments": "",
                             # Gemini returns a thought signature here and expects it back with the tool call.
                             "extra_content": getattr(tc, "extra_content", None),
-                        }
-                        tool_call_args = ""
-                    if tc.function and tc.function.arguments:
-                        tool_call_args += tc.function.arguments
-                        if current_tool_call:
-                            current_tool_call["arguments"] = tool_call_args
+                        })
+                    if tc.function and tc.function.arguments and function_calls:
+                        function_calls[-1]["arguments"] += tc.function.arguments
             
             if delta.content:
                 full_answer += delta.content
@@ -79,16 +76,8 @@ RULE: Answer directly if it's general knowledge. Only search for specific docume
                 if text_chunk_callback:
                     await text_chunk_callback(delta.content)
 
-            
-            # Check finish reason
-            if chunk.choices[0].finish_reason == "tool_calls" and current_tool_call:
-                function_calls.append(current_tool_call)
-                current_tool_call = None
-                tool_call_args = ""
-
-        # Gemini's OpenAI-compatible stream ends a tool call with finish_reason "stop", not "tool_calls".
-        if current_tool_call:
-            function_calls.append(current_tool_call)
+        # Calls are collected without looking at finish_reason: Gemini ends a tool call with "stop", not "tool_calls".
+        function_calls = [fc for fc in function_calls if fc["name"] == "search_documents"]
 
         answer = full_answer
         
@@ -101,25 +90,27 @@ RULE: Answer directly if it's general knowledge. Only search for specific docume
                     "message": "🔍 Searching documents..."
                 })
 
+            queries = [(json.loads(fc["arguments"]) if fc["arguments"] else {}).get("query", "") for fc in function_calls]
+            results = await asyncio.gather(*(asyncio.to_thread(search_documents, q) for q in queries))
+
+            # One assistant message carries every call, then one tool message answers each.
+            tool_calls = []
             for fc in function_calls:
-                if fc["name"] == "search_documents":
-                    args = json.loads(fc["arguments"]) if fc["arguments"] else {}
-                    query = args.get("query", "")
-                    search_results = await asyncio.to_thread(search_documents, query)
-                
-                    tool_call = {
-                        "id": fc["id"],
-                        "type": "function",
-                        "function": {"name": fc["name"], "arguments": fc["arguments"] or "{}"},
-                    }
-                    if fc.get("extra_content"):
-                        tool_call["extra_content"] = fc["extra_content"]
-                    conversation_history.append({"role": "assistant", "content": None, "tool_calls": [tool_call]})
-                    conversation_history.append({
-                        "role": "tool",
-                        "tool_call_id": fc["id"],
-                        "content": f"Search Results: {search_results}"
-                    })
+                tool_call = {
+                    "id": fc["id"],
+                    "type": "function",
+                    "function": {"name": fc["name"], "arguments": fc["arguments"] or "{}"},
+                }
+                if fc.get("extra_content"):
+                    tool_call["extra_content"] = fc["extra_content"]
+                tool_calls.append(tool_call)
+            conversation_history.append({"role": "assistant", "content": None, "tool_calls": tool_calls})
+            for fc, search_results in zip(function_calls, results):
+                conversation_history.append({
+                    "role": "tool",
+                    "tool_call_id": fc["id"],
+                    "content": f"Search Results: {search_results}"
+                })
 
             if websocket:
                 await websocket.send_json({
