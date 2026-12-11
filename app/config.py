@@ -9,5 +9,8 @@ class Settings:
     CHAT_MODEL = "gemini-2.5-flash"
     CHROMA_DB_PATH = "./chroma_db"
     COLLECTION_NAME = "docs"
+    # Names match .env.example; the upper-case forms are accepted too.
+    SARVAM_API_KEY = os.getenv("Sarvam_key") or os.getenv("SARVAM_API_KEY")
+    CARTESIA_API_KEY = os.getenv("Cartesia_key") or os.getenv("CARTESIA_API_KEY")
 
 settings = Settings()
