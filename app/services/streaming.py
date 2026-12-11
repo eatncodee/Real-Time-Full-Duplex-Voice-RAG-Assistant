@@ -62,7 +62,9 @@ RULE: Answer directly if it's general knowledge. Only search for specific docume
                         current_tool_call = {
                             "id": tc.id,
                             "name": tc.function.name,
-                            "arguments": ""
+                            "arguments": "",
+                            # Gemini returns a thought signature here and expects it back with the tool call.
+                            "extra_content": getattr(tc, "extra_content", None),
                         }
                         tool_call_args = ""
                     if tc.function and tc.function.arguments:
@@ -84,6 +86,10 @@ RULE: Answer directly if it's general knowledge. Only search for specific docume
                 current_tool_call = None
                 tool_call_args = ""
 
+        # Gemini's OpenAI-compatible stream ends a tool call with finish_reason "stop", not "tool_calls".
+        if current_tool_call:
+            function_calls.append(current_tool_call)
+
         answer = full_answer
         
         if function_calls:
@@ -101,12 +107,17 @@ RULE: Answer directly if it's general knowledge. Only search for specific docume
                     query = args.get("query", "")
                     search_results = await asyncio.to_thread(search_documents, query)
                 
+                    tool_call = {
+                        "id": fc["id"],
+                        "type": "function",
+                        "function": {"name": fc["name"], "arguments": fc["arguments"] or "{}"},
+                    }
+                    if fc.get("extra_content"):
+                        tool_call["extra_content"] = fc["extra_content"]
+                    conversation_history.append({"role": "assistant", "content": None, "tool_calls": [tool_call]})
                     conversation_history.append({
-                        "role": "assistant",
-                        "content": f"I searched the knowledge base for '{query}'."
-                    })
-                    conversation_history.append({
-                        "role": "system",
+                        "role": "tool",
+                        "tool_call_id": fc["id"],
                         "content": f"Search Results: {search_results}"
                     })
 
