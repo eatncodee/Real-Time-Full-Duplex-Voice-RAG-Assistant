@@ -160,3 +160,18 @@ Not verified live: the end-to-end run with real Gemini was stopped before it fin
 - Each answer is stored twice in history on the old route (`app/routes/voice.py:125-128`). This predates the branch and is left as is; the new session layer (Phase 4) owns history.
 - Nobody has listened to the TTS audio yet. The same three sentences gave 6.2–10.8 s of audio across runs.
 - Next: Phase 2 (LiveKit transport).
+
+---
+
+## 2026-12-17 — Phase 2: LiveKit transport (built; live room test pending)
+
+Dependencies added (approved): `livekit` 1.3.0, `livekit-api` 2.0.1, `numpy` (it was only coming in through other packages). Every SDK name from the plan was checked against the installed version: `AudioStream.from_track(sample_rate=16000, frame_size_ms=20)` resamples the 48 kHz WebRTC mic for us; `AudioSource(24000, 1, queue_size_ms)` has `capture_frame`, `clear_queue`, `wait_for_playout` and `queued_duration`; `send_text(topic=)` / `register_text_stream_handler`; `AccessToken().with_grants(VideoGrants(...))`. The browser side uses `livekit-client@2.9.1`, and `registerTextStreamHandler`, `sendText`, `startAudio` and `setMicrophoneEnabled` were all confirmed present.
+
+What's built: see "LiveKit transport" in [voice-pipeline.md](voice-pipeline.md).
+
+Checked:
+- `POST /voice/session` without LiveKit settings → 503 with a clear message (curl); `GET /voice/livekit` → 200.
+- `tests/voice/test_livekit_session.py`: the token is limited to its room, identity, name and a 1 h lifetime; 503 without settings; 429 at the session cap; a failed Cartesia start closes the bot and leaves no session behind.
+- `uv run pytest` → 56 passed.
+
+Not checked yet: an actual room. `.env` has no `LIVEKIT_URL` / `LIVEKIT_API_KEY` / `LIVEKIT_API_SECRET`. Once they're added, the check is: open `http://localhost:8000/voice/livekit`, press Start, hear the greeting, then hear your own voice about 1 s later. Stop or close the tab, and the server log should show "Bot left room".

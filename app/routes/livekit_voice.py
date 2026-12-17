@@ -1,0 +1,88 @@
+"""Starts a LiveKit voice session: makes a room, starts the bot in it, and gives the browser a token to join."""
+
+import asyncio
+import logging
+import uuid
+from pathlib import Path
+
+from fastapi import APIRouter, HTTPException
+from fastapi.responses import FileResponse
+
+from app.config import settings
+from app.voice.echo_session import run_echo_session
+from app.voice.livekit_bot import LiveKitBot, participant_token
+from app.voice.tts.cartesia_stream import CartesiaStreamingSynthesizer
+
+log = logging.getLogger(__name__)
+router = APIRouter(prefix="/voice", tags=["voice"])
+
+PAGE = Path(__file__).resolve().parent.parent / "frontend" / "livekit.html"
+# Each session holds two provider sockets and a room connection in this process.
+MAX_SESSIONS = 5
+USER_JOIN_TIMEOUT_S = 30
+
+_sessions: dict[str, asyncio.Task] = {}
+
+
+@router.get("/livekit", include_in_schema=False)
+async def page() -> FileResponse:
+    return FileResponse(PAGE)
+
+
+@router.post("/session")
+async def create_session() -> dict:
+    if not (settings.LIVEKIT_URL and settings.LIVEKIT_API_KEY and settings.LIVEKIT_API_SECRET):
+        raise HTTPException(503, "LiveKit is not configured (LIVEKIT_URL, LIVEKIT_API_KEY, LIVEKIT_API_SECRET in .env)")
+    if len(_sessions) >= MAX_SESSIONS:
+        raise HTTPException(429, f"Too many voice sessions running (max {MAX_SESSIONS})")
+
+    room = f"voice-{uuid.uuid4().hex[:12]}"
+    user_identity = f"user-{uuid.uuid4().hex[:8]}"
+    bot = LiveKitBot(
+        url=settings.LIVEKIT_URL,
+        api_key=settings.LIVEKIT_API_KEY,
+        api_secret=settings.LIVEKIT_API_SECRET,
+        room_name=room,
+        user_identity=user_identity,
+    )
+    synthesizer = CartesiaStreamingSynthesizer(settings.CARTESIA_API_KEY)
+    # Connect both before answering, so the browser joins a room where the bot is already listening.
+    try:
+        await asyncio.gather(bot.connect(), synthesizer.start())
+    except Exception as exc:
+        await asyncio.gather(synthesizer.close(), bot.aclose(), return_exceptions=True)
+        log.exception("Could not start voice session %s", room)
+        raise HTTPException(502, f"Could not start the voice session: {exc}") from exc
+
+    task = asyncio.create_task(_run(bot, synthesizer))
+    _sessions[room] = task
+    task.add_done_callback(lambda _: _sessions.pop(room, None))
+
+    token = participant_token(
+        api_key=settings.LIVEKIT_API_KEY, api_secret=settings.LIVEKIT_API_SECRET, room=room, identity=user_identity, name="You"
+    )
+    return {"url": settings.LIVEKIT_URL, "token": token, "room": room}
+
+
+async def close_all_sessions() -> None:
+    for task in list(_sessions.values()):
+        task.cancel()
+    await asyncio.gather(*_sessions.values(), return_exceptions=True)
+
+
+async def _run(bot: LiveKitBot, synthesizer: CartesiaStreamingSynthesizer) -> None:
+    try:
+        try:
+            await asyncio.wait_for(bot.user_joined.wait(), timeout=USER_JOIN_TIMEOUT_S)
+        except TimeoutError:
+            log.info("Nobody joined %s within %ss", bot.room_name, USER_JOIN_TIMEOUT_S)
+            return
+        session = asyncio.create_task(run_echo_session(bot, synthesizer))
+        left = asyncio.create_task(bot.user_left.wait())
+        await asyncio.wait({session, left}, return_when=asyncio.FIRST_COMPLETED)
+        for t in (session, left):
+            t.cancel()
+        if session.done() and not session.cancelled() and session.exception():
+            log.error("Voice session %s failed", bot.room_name, exc_info=session.exception())
+    finally:
+        await asyncio.gather(synthesizer.close(), bot.aclose(), return_exceptions=True)

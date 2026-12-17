@@ -1,0 +1,77 @@
+import jwt
+import pytest
+from fastapi.testclient import TestClient
+
+from app.config import settings
+from app.main import app
+from app.routes import livekit_voice
+from app.voice.livekit_bot import participant_token
+
+
+def test_participant_token_grants_only_its_room():
+    token = participant_token(api_key="key", api_secret="secret-" + "x" * 32, room="voice-abc", identity="user-1", name="You")
+    claims = jwt.decode(token, "secret-" + "x" * 32, algorithms=["HS256"])
+    assert claims["iss"] == "key"
+    assert claims["sub"] == "user-1"
+    assert claims["name"] == "You"
+    assert claims["video"]["room"] == "voice-abc"
+    assert claims["video"]["roomJoin"] is True
+    assert claims["exp"] - claims["nbf"] == 3600
+
+
+@pytest.fixture
+def client():
+    with TestClient(app) as c:
+        yield c
+
+
+def test_session_needs_livekit_settings(client, monkeypatch):
+    monkeypatch.setattr(settings, "LIVEKIT_URL", None)
+    response = client.post("/voice/session")
+    assert response.status_code == 503
+    assert "LIVEKIT_URL" in response.json()["detail"]
+
+
+def test_session_is_refused_when_too_many_are_running(client, monkeypatch):
+    monkeypatch.setattr(settings, "LIVEKIT_URL", "wss://example.livekit.cloud")
+    monkeypatch.setattr(settings, "LIVEKIT_API_KEY", "key")
+    monkeypatch.setattr(settings, "LIVEKIT_API_SECRET", "secret")
+    monkeypatch.setattr(livekit_voice, "_sessions", {f"room-{i}": object() for i in range(livekit_voice.MAX_SESSIONS)})
+    response = client.post("/voice/session")
+    assert response.status_code == 429
+
+
+def test_failed_start_leaves_no_bot_behind(client, monkeypatch):
+    monkeypatch.setattr(settings, "LIVEKIT_URL", "wss://example.livekit.cloud")
+    monkeypatch.setattr(settings, "LIVEKIT_API_KEY", "key")
+    monkeypatch.setattr(settings, "LIVEKIT_API_SECRET", "secret")
+    closed = []
+
+    class Bot:
+        def __init__(self, **kwargs):
+            pass
+
+        async def connect(self):
+            pass
+
+        async def aclose(self):
+            closed.append("bot")
+
+    class Synth:
+        def __init__(self, key):
+            pass
+
+        async def start(self):
+            raise RuntimeError("cartesia down")
+
+        async def close(self):
+            closed.append("synth")
+
+    monkeypatch.setattr(livekit_voice, "LiveKitBot", Bot)
+    monkeypatch.setattr(livekit_voice, "CartesiaStreamingSynthesizer", Synth)
+
+    response = client.post("/voice/session")
+
+    assert response.status_code == 502
+    assert sorted(closed) == ["bot", "synth"]
+    assert livekit_voice._sessions == {}

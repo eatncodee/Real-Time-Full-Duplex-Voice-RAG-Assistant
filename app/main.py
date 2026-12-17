@@ -1,6 +1,7 @@
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from app.routes import documents, chat,voice
+from app.routes import livekit_voice
 import asyncio
 from app.services.rag import search_documents
 
@@ -22,6 +23,7 @@ app.add_middleware(
 app.include_router(documents.router)
 app.include_router(chat.router)
 app.include_router(voice.router)
+app.include_router(livekit_voice.router)
 
 @app.on_event("startup")
 async def startup_event():
@@ -31,6 +33,10 @@ async def startup_event():
         print("✅ Database warmed up and ready!")
     except Exception as e:
         print(f"⚠️ Warmup failed, but server will continue: {e}")
+
+@app.on_event("shutdown")
+async def shutdown_event():
+    await livekit_voice.close_all_sessions()
 
 @app.get("/")
 async def root():

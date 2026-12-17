@@ -12,5 +12,8 @@ class Settings:
     # Names match .env.example; the upper-case forms are accepted too.
     SARVAM_API_KEY = os.getenv("Sarvam_key") or os.getenv("SARVAM_API_KEY")
     CARTESIA_API_KEY = os.getenv("Cartesia_key") or os.getenv("CARTESIA_API_KEY")
+    LIVEKIT_URL = os.getenv("LIVEKIT_URL")
+    LIVEKIT_API_KEY = os.getenv("LIVEKIT_API_KEY")
+    LIVEKIT_API_SECRET = os.getenv("LIVEKIT_API_SECRET")
 
 settings = Settings()

@@ -87,7 +87,28 @@ close()
 
 End-to-end baseline (old route, document question): **5.3 s** from end of speech to first audio. See [progress.md](progress.md).
 
-## LiveKit transport, VAD, session, barge-in *(planned)*
+## LiveKit transport (built, not yet run against a real room)
+
+```
+browser (livekit.html)                         FastAPI process
+──────────────────────                         ───────────────
+POST /voice/session ─────────────────────────► makes room "voice-<id>", connects the bot and the Cartesia socket,
+                    ◄──── {url, token, room}    then returns a token for user "user-<id>" (1 h, this room only)
+joins the room, publishes the mic (AEC, NS, AGC on), plays the bot's track
+mic (Opus, 20 ms) ──► LiveKit Cloud ──► AudioStream(16 kHz, 20 ms frames) ──► bot.on_audio(pcm)
+bot track ◄── LiveKit Cloud ◄── AudioSource(24 kHz, 2 s queue) ◄── bot.play(pcm)
+text topics ◄── bot.send(topic, json)         client topics ──► bot.on_message(topic, handler)
+```
+
+- `app/voice/livekit_bot.py` (`LiveKitBot`): the media layer only. `connect()` joins as `assistant-bot` and publishes a 24 kHz track. Only the expected user's mic is read; other participants and their messages are ignored. `play()` queues audio, `clear_playout()` drops queued audio (barge-in), `wait_for_playout()` waits until it has played. `user_joined` / `user_left` are events.
+- `app/routes/livekit_voice.py`:
+  - `POST /voice/session`: 503 if LiveKit isn't configured, 429 above `MAX_SESSIONS` (5), 502 if the bot or Cartesia can't connect, in which case both are closed again.
+  - A session ends when the user leaves or doesn't join within 30 s; then the bot leaves and the sockets close. App shutdown closes all sessions.
+  - `GET /voice/livekit` serves the page.
+- `app/frontend/livekit.html`: Start/Stop, a state pill and a log of every server message. It loads `livekit-client@2.9.1` from jsDelivr.
+- Phase 2 runs `app/voice/echo_session.py`: the bot speaks a greeting through Cartesia, then plays your mic back 1 s late. It proves both audio directions; Phase 3 replaces it.
+
+## VAD, session, barge-in *(planned)*
 
 Phases 2–5: `livekit_bot.py` (room, tracks, text topics), `vad/silero.py`, `state.py`, `session.py`, `playout.py`. The client↔server topics and states are in the plan (§3).
 
