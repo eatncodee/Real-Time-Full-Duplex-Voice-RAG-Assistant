@@ -32,10 +32,22 @@ def test_session_needs_livekit_settings(client, monkeypatch):
     assert "LIVEKIT_URL" in response.json()["detail"]
 
 
+def test_session_needs_speech_keys(client, monkeypatch):
+    monkeypatch.setattr(settings, "LIVEKIT_URL", "wss://example.livekit.cloud")
+    monkeypatch.setattr(settings, "LIVEKIT_API_KEY", "key")
+    monkeypatch.setattr(settings, "LIVEKIT_API_SECRET", "secret")
+    monkeypatch.setattr(settings, "SARVAM_API_KEY", None)
+    response = client.post("/voice/session")
+    assert response.status_code == 503
+    assert "Sarvam_key" in response.json()["detail"]
+
+
 def test_session_is_refused_when_too_many_are_running(client, monkeypatch):
     monkeypatch.setattr(settings, "LIVEKIT_URL", "wss://example.livekit.cloud")
     monkeypatch.setattr(settings, "LIVEKIT_API_KEY", "key")
     monkeypatch.setattr(settings, "LIVEKIT_API_SECRET", "secret")
+    monkeypatch.setattr(settings, "SARVAM_API_KEY", "sarvam")
+    monkeypatch.setattr(settings, "CARTESIA_API_KEY", "cartesia")
     monkeypatch.setattr(livekit_voice, "_sessions", {f"room-{i}": object() for i in range(livekit_voice.MAX_SESSIONS)})
     response = client.post("/voice/session")
     assert response.status_code == 429
@@ -45,6 +57,8 @@ def test_failed_start_leaves_no_bot_behind(client, monkeypatch):
     monkeypatch.setattr(settings, "LIVEKIT_URL", "wss://example.livekit.cloud")
     monkeypatch.setattr(settings, "LIVEKIT_API_KEY", "key")
     monkeypatch.setattr(settings, "LIVEKIT_API_SECRET", "secret")
+    monkeypatch.setattr(settings, "SARVAM_API_KEY", "sarvam")
+    monkeypatch.setattr(settings, "CARTESIA_API_KEY", "cartesia")
     closed = []
 
     class Bot:
@@ -100,3 +114,49 @@ async def test_bot_leaves_at_once_when_the_user_leaves_before_their_mic_arrives(
     await livekit_voice._run(Bot(), Synth())
     assert time.perf_counter() - started < 1
     assert Bot.closed
+
+
+async def test_cancelling_a_running_session_closes_its_stt_sockets_before_the_bot(monkeypatch):
+    # Review finding: on app shutdown the session task kept running with a Sarvam socket open.
+    import asyncio
+
+    from app.voice.fakes import FakeRecognizer, FakeSynthesizer
+
+    order = []
+
+    class Recognizer(FakeRecognizer):
+        async def close(self):
+            order.append("stt")
+            await super().close()
+
+    class Bot:
+        room_name = "voice-test"
+        on_audio = None
+
+        def __init__(self):
+            self.user_joined = asyncio.Event()
+            self.user_left = asyncio.Event()
+            self.user_joined.set()
+
+        async def send(self, topic, data=None):
+            pass
+
+        async def play(self, pcm):
+            pass
+
+        async def wait_for_playout(self):
+            pass
+
+        async def aclose(self):
+            order.append("bot")
+
+    monkeypatch.setattr(livekit_voice, "SarvamStreamingRecognizer", lambda _key: Recognizer())
+    run = asyncio.create_task(livekit_voice._run(Bot(), FakeSynthesizer()))
+    await asyncio.sleep(0.05)  # greeting done, listening with the next socket open
+
+    run.cancel()
+    await asyncio.gather(run, return_exceptions=True)
+
+    assert order == ["stt", "bot"]
+    leftovers = [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]
+    assert leftovers == []

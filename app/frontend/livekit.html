@@ -18,6 +18,7 @@
     .state { padding: 4px 10px; border-radius: 999px; background: var(--panel); color: var(--muted); }
     .state[data-state="listening"] { color: var(--ok); }
     .state[data-state="speaking"] { color: var(--accent); }
+    .state[data-state="hearing"] { color: var(--ok); font-weight: 600; }
     .state[data-state="processing"] { color: var(--warn); }
     .state[data-state="error"] { color: var(--err); }
     #log { margin-top: 16px; background: var(--panel); border-radius: 8px; padding: 12px; height: 360px; overflow: auto;
@@ -36,7 +37,7 @@
 </main>
 <script>
   // Topics the server sends; must match the names used in app/voice/ (send(...) calls).
-  const SERVER_TOPICS = ["state", "user-transcription", "bot-transcription", "interrupted", "call-data"];
+  const SERVER_TOPICS = ["state", "user-transcription", "bot-transcription", "metrics", "interrupted", "call-data"];
   const { Room, RoomEvent, Track } = LivekitClient;
   const startBtn = document.getElementById("start");
   const stopBtn = document.getElementById("stop");

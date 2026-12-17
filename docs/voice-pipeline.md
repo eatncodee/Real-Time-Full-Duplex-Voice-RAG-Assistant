@@ -87,6 +87,17 @@ close()
 
 End-to-end baseline (old route, document question): **5.3 s** from end of speech to first audio. See [progress.md](progress.md).
 
+Phase 3 over LiveKit Cloud, with repeat-back standing in for the LLM (3 turns, `livekit_turn_check.py`):
+
+| From the user's last word to… | Time |
+|---|---|
+| bot says `processing` (the VAD's 700 ms silence window + transport) | ~890–915 ms |
+| transcript, server clock from VAD end | 75–195 ms |
+| first reply audio queued, server clock from VAD end | 190–310 ms |
+| **first reply audio heard by the user** | **1.34–1.67 s** |
+
+Without the LLM, the biggest share is the 700 ms silence window. After that comes about 300–450 ms of LiveKit transport and jitter buffering.
+
 ## LiveKit transport (built and checked against LiveKit Cloud)
 
 ```
@@ -107,12 +118,30 @@ text topics ◄── bot.send(topic, json)         client topics ──► bot.
   - `GET /voice/livekit` serves the page.
 - `app/frontend/livekit.html`: Start/Stop, a state pill and a log of every server message. It loads `livekit-client@2.9.1` from jsDelivr. If starting fails (for example, the mic is blocked), it says so and leaves the room.
 - Logging: `app.*` loggers at INFO ("Bot joined room …", "Bot left room …"). The `livekit` logger is at ERROR because libwebrtc logs every ICE candidate it skips as a warning. A few "codec collision" errors from libwebrtc still show up at session start; audio works despite them.
-- `latency_tests/livekit_echo_check.py` is the end-to-end check for this layer. A scripted user joins through the API, waits for the greeting, plays a WAV as its mic, and records the bot. It passes when the greeting is longer than 1 s and the echo's envelope correlation peak stands out from every other alignment with similar loudness.
-- Phase 2 runs `app/voice/echo_session.py`: the bot speaks a greeting through Cartesia, then plays your mic back 1 s late. It proves both audio directions; Phase 3 replaces it.
+- `latency_tests/livekit_turn_check.py` is the end-to-end check: a scripted user joins through the API, waits for the greeting, says a WAV N times, and checks every turn's states, transcript and reply audio. (Phase 2's echo probe and its check were replaced by it.)
 
-## VAD, session, barge-in *(planned)*
+## VAD and the turn loop (Phase 3, half-duplex)
 
-Phases 2–5: `livekit_bot.py` (room, tracks, text topics), `vad/silero.py`, `state.py`, `session.py`, `playout.py`. The client↔server topics and states are in the plan (§3).
+```
+mic 20 ms frames ─► SileroVad ──START──► send 300 ms pre-roll + every frame ─► Sarvam socket (opened ahead of time)
+                         └────END (700 ms silence)──► finalize ─► transcript ─► respond(text) deltas
+                                    └─► open the NEXT turn's Sarvam socket now      │
+SentenceChunker ◄────────────────────────────────────────────────────────────────────┘
+      └─► Cartesia reply (one context) ─► bot.play() ─► wait_for_playout ─► listen again
+```
+
+- `app/voice/vad/silero.py` (`SileroVad`): Silero v5 over ONNX (`silero_vad.onnx`, MIT, the same file Trovex ships). 512-sample chunks with the previous 64 samples in front, which is what Silero's own wrapper does. Trovex leaves that out; without it our clip broke into several bursts, with it the clip is one clean run (`docs/progress.md`, Phase 3). START at probability ≥ 0.5. END after 700 ms of chunks under 0.35. In-between chunks keep the current state. About 0.19 ms per 32 ms chunk, so it runs on the event loop with no worker thread.
+- `app/voice/session.py` (`VoiceSession`): greet → listen → finalize → reply → listen.
+  - STT gets audio only from speech start (plus 300 ms pre-roll), so Sarvam isn't sent silence.
+  - The next turn's socket opens at end of speech, while this turn is answered. Sarvam keeps an idle socket open for at least 200 s (tested at 5/30/90/200 s). If the socket is dead anyway, the first write fails, and the session reconnects once and resends the utterance.
+  - An STT or TTS failure skips the turn and the session keeps listening. An unfinished reply is cancelled. A reply with no text is cancelled rather than ended, because ending an empty Cartesia context waits for audio that never comes.
+  - Half-duplex: `bot.on_audio` is unset while the bot speaks, so the mic is dropped. Barge-in is Phase 5.
+  - `respond(text)` is an async iterator of text deltas. Phase 3 uses `repeat_back` ("You said: …"); Phase 4 plugs the RAG brain in.
+- States on the `state` topic: `speaking` (first audio of a reply) → `listening` → `hearing` (VAD start) → `processing` (VAD end) → `speaking` … Other topics: `user-transcription` `{text, language}`, `bot-transcription` `{text}` per sentence, and `metrics` `{turn, speech_end_to_transcript_ms}` / `{turn, speech_end_to_first_audio_ms}`.
+
+## Barge-in *(planned, Phase 5)*
+
+`playout.py`, VAD kept on while speaking, `clear_playout()`, history cut to what was heard. The plan (§5) has the details.
 
 ## Running the checks
 
@@ -120,6 +149,7 @@ Phases 2–5: `livekit_bot.py` (room, tracks, text topics), `vad/silero.py`, `st
 uv run pytest                                                   # all unit/contract tests (no network)
 uv run python latency_tests/stt_stream_latency.py [wav] [frame_ms] [model]
 uv run python latency_tests/tts_stream_latency.py [out.wav]
+uv run uvicorn app.main:app --port 8000 && uv run python latency_tests/livekit_turn_check.py [wav] [turns] [expect]
 uv run uvicorn app.main:app --port 8000 && uv run python latency_tests/baseline_ws_latency.py [wav] [runs]
 ```
 The latency scripts call the real Sarvam/Cartesia/Gemini APIs with the keys in `.env`.

@@ -201,3 +201,54 @@ Also: Python logging wasn't configured, so the app's `log.info` lines never appe
 `uv run pytest` → 57 passed.
 
 Not checked: you hearing the greeting and your own echo through your own browser and mic. Open `http://localhost:8000/voice/livekit` in Chrome with the server running.
+
+## 2026-12-17 — Phase 3: Silero VAD and the turn loop over LiveKit
+
+**Built:** `app/voice/vad/silero.py`, `app/voice/session.py`, route wiring, page states, `latency_tests/livekit_turn_check.py`. The Phase 2 echo probe is removed. `onnxruntime` is now a direct dependency; it was already installed through chromadb.
+
+**Silero context finding:** Silero v5 expects each 512-sample chunk with the previous 64 samples in front. Trovex's `silero.ts` feeds bare chunks. On `golden_test.wav` at p ≥ 0.5:
+- Bare chunks: the sentence breaks into many short bursts with dips below 0.5 inside words, 258 speech chunks.
+- With context: long clean runs that break only at real pauses, 277 speech chunks.
+- Speech found between 1056 ms and 11104 ms either way.
+
+So we feed the context. Inference takes 0.18–0.19 ms per 32 ms chunk, so there's no worker thread.
+
+**VAD unit results:** one START and one END for each golden clip. END lands 704 ms after the last speech chunk with `silence_ms=700`. Pauses of ~350 ms inside a sentence don't end the turn. Frame sizes from 1 to 2048 samples give identical events. Hiss and silence give none. (`tests/voice/test_silero_vad.py`, 12 tests.)
+
+**Sarvam idle sockets:** a socket opened ahead of time and left idle for 5, 30, 90 and 200 s still transcribed the clip correctly, finalizing in 106–117 ms. So opening the next turn's socket at end of speech is safe. A reconnect-and-resend path covers it anyway, tested with a fake.
+
+**Live check** (`livekit_turn_check.py golden_test_short.wav 3`, LiveKit Cloud): PASS, 3 of 3 turns with `hearing → processing → speaking → listening`, transcript "Is Rudraksh a good problem solver and usne kitne", and reply audio heard.
+
+| Turn | VAD end → transcript (server) | VAD end → first audio (server) | Last word → `processing` (client) | Last word → reply heard (client) |
+|---|---|---|---|---|
+| 1 | 132 ms | 242 ms | 894 ms | 1337 ms |
+| 2 | 175 ms | 293 ms | 914 ms | 1597 ms |
+| 3 | 194 ms | 308 ms | 891 ms | 1667 ms |
+
+An earlier run gave 100/76 ms transcripts and 188–228 ms first audio. Without the LLM, a reply is heard about 1.3–1.7 s after the last word. The VAD's 700 ms silence window is the largest share; 500 ms is the floor Sarvam's finalize assumes (its comment), so Phase 4 can try 500–600 ms.
+
+**Bugs found on the way:**
+- When TTS failed partway through a reply, the session didn't cancel it. Cartesia's reply cancels itself, but the interface doesn't promise that. Fixed; `test_tts_failure_skips_the_reply_and_the_session_keeps_listening` fails on the old code.
+- The check script's own bugs: "last speech frame" was timed when the frame was *queued*, not sent (the mic source buffers up to 1 s), which overstated client latency by ~2 s. Also, cancelling its silence-sender mid-`capture_frame` broke the source for the next turn (`InvalidState`). Both fixed in the script.
+
+**DNS on this machine, again:** several live runs failed before any of our code ran.
+- Session start got a 502 when Cartesia's handshake timed out at 10 s; its CloudFront record expires every 60 s.
+- Sarvam lookup took 10 s and the LiveKit host lookup 5 s.
+- The scripted client's own LiveKit connect timed out on the region lookup, once leaving it with no mic.
+
+Runs pass after `getent ahosts` warms the cache. The fix is outside the repo: a working DNS resolver on this machine (`resolvectl` shows the router `192.168.29.1`). A browser test would hit the same thing.
+
+`uv run pytest` → 83 passed.
+
+Not checked: speaking to it yourself in Chrome. The browser pane blocks the mic.
+
+**Independent review (fresh agent) and `/code-review`.** All fixed, each with a test.
+- A failed STT reconnect, or a failed fallback connect, ended the whole session. Now it skips the turn.
+- On app shutdown, cancelling `_run` left the session task running with a Sarvam socket open (`asyncio.wait` doesn't cancel what it waits on). It now cancels and awaits both in `finally`.
+- The resend path was tested only on the first frame, and the VAD band wasn't tested at all. Both mutations passed the old tests.
+- VAD silence was counted as a total of chunks, so in-between chunks paused it. END could come seconds late, or never under steady noise. It is now timed from the first silent chunk, as Silero's VADIterator does.
+- A responder exception or a `new_reply()` failure ended the session. Now it skips the reply and closes the responder's generator.
+- With STT down, the session retried on every frame of the same sentence. Then the skip path waited for a second END when the failing frame already carried the END, leaving the user in "hearing" until they spoke again. Both fixed.
+- The half-duplex test didn't send audio while the bot spoke. The check script raised KeyError on a turn missing a state. The Silero model loaded lazily on the event loop; it now loads at startup. CLAUDE.md drifted from AGENTS.md, and `tests/test_repo_docs.py` now guards that.
+
+`uv run pytest` → 92 passed. The live 3-turn check passed twice after the fixes: reply heard 1.18–1.66 s after the last word, with one outlier at 2.09 s (turn 1 of the last run: `speaking` arrived at 1.15 s, so the extra ~0.9 s was between the bot queuing audio and loud audio reaching the client; not investigated further).
