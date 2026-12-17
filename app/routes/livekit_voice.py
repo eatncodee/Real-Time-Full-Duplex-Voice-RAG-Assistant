@@ -14,6 +14,8 @@ from app.voice.brain import Brain
 from app.voice.session import VoiceSession
 from app.voice.stt.sarvam_stream import SarvamStreamingRecognizer
 from app.voice.tts.cartesia_stream import CartesiaStreamingSynthesizer
+from app.voice.tts.fallback import FallbackSynthesizer
+from app.voice.tts.sarvam_stream import SarvamStreamingSynthesizer
 
 log = logging.getLogger(__name__)
 router = APIRouter(prefix="/voice", tags=["voice"])
@@ -41,8 +43,9 @@ async def status() -> dict:
 async def create_session() -> dict:
     if not (settings.LIVEKIT_URL and settings.LIVEKIT_API_KEY and settings.LIVEKIT_API_SECRET):
         raise HTTPException(503, "LiveKit is not configured (LIVEKIT_URL, LIVEKIT_API_KEY, LIVEKIT_API_SECRET in .env)")
-    if not (settings.SARVAM_API_KEY and settings.CARTESIA_API_KEY):
-        raise HTTPException(503, "Speech is not configured (Sarvam_key and Cartesia_key in .env)")
+    if not settings.SARVAM_API_KEY:
+        # Sarvam does the speech-to-text, and is the backup voice when Cartesia is missing or down.
+        raise HTTPException(503, "Speech is not configured (Sarvam_key in .env)")
     if len(_sessions) >= MAX_SESSIONS:
         raise HTTPException(429, f"Too many voice sessions running (max {MAX_SESSIONS})")
 
@@ -55,7 +58,7 @@ async def create_session() -> dict:
         room_name=room,
         user_identity=user_identity,
     )
-    synthesizer = CartesiaStreamingSynthesizer(settings.CARTESIA_API_KEY)
+    synthesizer = _synthesizer()
     # Connect both before answering, so the browser joins a room where the bot is already listening.
     try:
         await asyncio.gather(bot.connect(), synthesizer.start())
@@ -80,7 +83,16 @@ async def close_all_sessions() -> None:
     await asyncio.gather(*_sessions.values(), return_exceptions=True)
 
 
-async def _run(bot: LiveKitBot, synthesizer: CartesiaStreamingSynthesizer) -> None:
+def _synthesizer() -> FallbackSynthesizer:
+    """Cartesia first (when configured), Sarvam Bulbul as the backup voice."""
+    providers = []
+    if settings.CARTESIA_API_KEY:
+        providers.append(CartesiaStreamingSynthesizer(settings.CARTESIA_API_KEY))
+    providers.append(SarvamStreamingSynthesizer(settings.SARVAM_API_KEY))
+    return FallbackSynthesizer(*providers)
+
+
+async def _run(bot: LiveKitBot, synthesizer: FallbackSynthesizer) -> None:
     try:
         joined = asyncio.create_task(bot.user_joined.wait())
         left_early = asyncio.create_task(bot.user_left.wait())

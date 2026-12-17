@@ -24,6 +24,8 @@ OUTPUT_FORMAT = {"container": "raw", "encoding": "pcm_s16le", "sample_rate": SAM
 
 
 class CartesiaStreamingSynthesizer:
+    name = "cartesia"
+
     def __init__(
         self,
         api_key: str,
