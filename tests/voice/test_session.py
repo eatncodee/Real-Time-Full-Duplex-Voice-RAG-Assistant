@@ -1005,3 +1005,136 @@ async def test_a_reply_that_cannot_start_leaves_the_previous_answer_alone(monkey
     await stop(task)
 
     assert brain.history == [{"role": "user", "content": "one"}, {"role": "assistant", "content": "Paris. "}]
+
+
+# --- Phase 7: live captions ---------------------------------------------------------------------------------
+
+
+def captioning(recognizers, segments_at=(10, 30)):
+    """Makes each recognizer report a finished segment (on_partial) after the given numbers of writes."""
+    make = recognizers.__call__
+
+    def new():
+        recognizer = make()
+        write = recognizer.write
+
+        async def captioned_write(pcm):
+            await write(pcm)
+            recognizer.writes_seen = getattr(recognizer, "writes_seen", 0) + 1
+            if recognizer.writes_seen in segments_at and recognizer.on_partial:
+                recognizer.on_partial(f"segment after {recognizer.writes_seen}")
+
+        recognizer.write = captioned_write
+        return recognizer
+
+    return new
+
+
+async def test_captions_stream_while_the_user_talks_and_the_final_transcript_comes_last():
+    bot = FakeBot()
+    _, task = await start(bot, captioning(Recognizers("the final words")))
+    await bot.say(SPEECH + SILENCE_1S)
+    await bot.wait_for(lambda: bot.states().count("listening") == 2)
+    await stop(task)
+
+    topics = [(t, d.get("text")) for t, d in bot.sent if t in ("user-caption", "user-transcription")]
+    assert topics == [
+        ("user-caption", "segment after 10"),
+        ("user-caption", "segment after 30"),
+        ("user-transcription", "the final words"),
+    ]
+    first_caption = next(i for i, (t, _) in enumerate(bot.sent) if t == "user-caption")
+    processing = [i for i, (t, d) in enumerate(bot.sent) if t == "state" and d["state"] == "processing"][0]
+    assert first_caption < processing  # sent while the user is still talking
+
+
+async def test_captions_continue_after_an_stt_reconnect():
+    bot = FakeBot()
+    recognizers = Recognizers("", "after reconnect", broken_writes={0: 3})
+    _, task = await start(bot, captioning(recognizers, segments_at=(40,)))
+    await bot.say(SPEECH + SILENCE_1S)
+    await bot.wait_for(lambda: any(t == "user-transcription" for t, _ in bot.sent))
+    await stop(task)
+
+    assert [d["text"] for t, d in bot.sent if t == "user-caption"] == ["segment after 40"]
+
+
+async def test_a_caption_from_the_final_flush_still_lands_before_the_transcript():
+    # Sarvam's flush can report one more segment (on_partial) inside finalize(); its send may be slower than
+    # the transcript's, and the page would then show the caption over the final text.
+    bot = FakeBot()
+    recognizers = Recognizers("final text")
+    make = recognizers.__call__
+
+    def new():
+        recognizer = make()
+        finalize = recognizer.finalize
+
+        async def finalize_with_a_last_segment():
+            recognizer.on_partial("last segment")
+            return await finalize()
+
+        recognizer.finalize = finalize_with_a_last_segment
+        return recognizer
+
+    send = bot.send
+
+    async def slow_captions(topic, data=None):
+        if topic == "user-caption":
+            await asyncio.sleep(0.05)
+        await send(topic, data)
+
+    bot.send = slow_captions
+    _, task = await start(bot, new)
+    await bot.say(SPEECH + SILENCE_1S)
+    await bot.wait_for(lambda: bot.states().count("listening") == 2)
+    await stop(task)
+
+    assert [t for t, _ in bot.sent if t in ("user-caption", "user-transcription")] == ["user-caption", "user-transcription"]
+
+
+async def test_closing_the_room_mid_turn_leaves_no_caption_task_behind():
+    # Review finding: cancelled while finalize() waited, a caption send that then failed was never retrieved.
+    bot = FakeBot()
+    recognizers = Recognizers("text")
+    make = recognizers.__call__
+    finalizing = asyncio.Event()
+
+    def new():
+        recognizer = make()
+
+        async def hangs_after_a_last_segment():
+            recognizer.on_partial("last segment")
+            finalizing.set()
+            await asyncio.sleep(60)
+
+        recognizer.finalize = hangs_after_a_last_segment
+        return recognizer
+
+    send = bot.send
+
+    async def room_closed_for_captions(topic, data=None):
+        if topic == "user-caption":
+            await asyncio.sleep(0.05)
+            raise ConnectionError("room closed")
+        await send(topic, data)
+
+    bot.send = room_closed_for_captions
+    session, task = await start(bot, new)
+    unretrieved = []
+    loop = asyncio.get_running_loop()
+    loop.set_exception_handler(lambda _loop, context: unretrieved.append(context["message"]))
+    try:
+        await bot.say(SPEECH + SILENCE_1S)
+        await asyncio.wait_for(finalizing.wait(), 5)
+        await stop(task)
+        await asyncio.sleep(0.1)
+        import gc
+
+        gc.collect()
+        await asyncio.sleep(0)
+    finally:
+        loop.set_exception_handler(None)
+
+    assert session._captions == []
+    assert unretrieved == []

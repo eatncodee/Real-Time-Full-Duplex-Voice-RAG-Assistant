@@ -78,6 +78,10 @@ class SarvamStreamingRecognizer:
                 "input_audio_codec": "pcm_s16le",
                 "vad_signals": "true",
                 "flush_signal": "true",
+                # Sarvam sends a segment only at a pause its VAD detects. With this, short pauses count, so
+                # live captions arrive every ~1-2 s while the user talks instead of once after they stop
+                # (measured in docs/progress.md, Phase 7). Our own VAD still decides when the turn ends.
+                "high_vad_sensitivity": "true",
             }
         )
         started = time.perf_counter()

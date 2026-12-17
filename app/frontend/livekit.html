@@ -21,6 +21,8 @@
     .state[data-state="hearing"] { color: var(--ok); font-weight: 600; }
     .state[data-state="processing"] { color: var(--warn); }
     .state[data-state="error"] { color: var(--err); }
+    #caption { margin-top: 16px; min-height: 1.5em; color: var(--muted); }
+    #caption.final { color: var(--text); }
     #log { margin-top: 16px; background: var(--panel); border-radius: 8px; padding: 12px; height: 360px; overflow: auto;
            font: 12px/1.5 ui-monospace, monospace; white-space: pre-wrap; word-break: break-word; }
   </style>
@@ -33,16 +35,18 @@
     <button id="stop" class="stop" disabled>Stop</button>
     <span class="state" id="state" data-state="idle">idle</span>
   </div>
+  <div id="caption" aria-live="polite"></div>
   <div id="log"></div>
 </main>
 <script>
   // Topics the server sends; must match the names used in app/voice/ (send(...) calls).
-  const SERVER_TOPICS = ["state", "user-transcription", "bot-transcription", "metrics", "interrupted", "call-data"];
+  const SERVER_TOPICS = ["state", "user-caption", "user-transcription", "bot-transcription", "metrics", "interrupted", "call-data"];
   const { Room, RoomEvent, Track } = LivekitClient;
   const startBtn = document.getElementById("start");
   const stopBtn = document.getElementById("stop");
   const stateEl = document.getElementById("state");
   const logEl = document.getElementById("log");
+  const captionEl = document.getElementById("caption");
   let room = null;
 
   function log(line) {
@@ -69,6 +73,11 @@
         room.registerTextStreamHandler(topic, async (reader) => {
           const data = JSON.parse((await reader.readAll()) || "{}");
           if (topic === "state") setState(data.state);
+          // Live caption while the user talks; the final transcription replaces it.
+          if (topic === "user-caption" || topic === "user-transcription") {
+            captionEl.textContent = `You: ${data.text}`;
+            captionEl.classList.toggle("final", topic === "user-transcription");
+          }
           log(`← ${topic} ${JSON.stringify(data)}`);
         });
       }

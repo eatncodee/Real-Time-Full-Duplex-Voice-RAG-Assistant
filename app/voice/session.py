@@ -103,6 +103,7 @@ class VoiceSession:
         self._speech_end = 0.0
         self._reconnected = False
         self._turn_metrics: dict = {}
+        self._captions: list[asyncio.Task] = []
         self.turns = 0
 
     async def run(self) -> None:
@@ -122,6 +123,11 @@ class VoiceSession:
         finally:
             self._bot.on_audio = None
             await self._discard_recognizers()
+            # After the recognizers are closed, so no new caption can start. Captions still in flight when the
+            # session is cancelled (room closed mid-turn) must not be left unretrieved.
+            for caption in self._captions:
+                caption.cancel()
+            await self._flush_captions()
 
     async def _listen(self, carry: list[bytes] | None = None) -> str | None:
         """Waits for the next utterance; None if speech-to-text failed (the user is told). `carry` is the audio that interrupted the bot, so it is heard first,
@@ -151,6 +157,7 @@ class VoiceSession:
                         continue
                     await self._bot.send("state", {"state": "hearing"})
                     self._recognizer = await self._take_recognizer()
+                    self._recognizer.on_partial = self._caption
                     for frame in preroll:
                         await self._write(frame, utterance)
                     preroll.clear()
@@ -169,6 +176,7 @@ class VoiceSession:
                 self._vad.process(await self._mic.get())
             if self._next_recognizer is None:
                 self._prepare_recognizer()
+            await self._flush_captions()
             await self._bot.send("state", {"state": "processing"})
             return None
         finally:
@@ -181,8 +189,10 @@ class VoiceSession:
         try:
             transcript = await recognizer.finalize()
         except SttError:
+            await self._flush_captions()
             log.exception("Speech-to-text failed in %s; asking the user to repeat", self._bot.room_name)
             return None
+        await self._flush_captions()
         self.turns += 1
         self._speech_end = speech_end
         self._turn_metrics = {}
@@ -192,6 +202,18 @@ class VoiceSession:
         self._turn_metrics["speech_end_to_transcript_ms"] = round(stt_ms)
         await self._bot.send("metrics", {"turn": self.turns, "speech_end_to_transcript_ms": round(stt_ms)})
         return transcript.text.strip()
+
+    def _caption(self, text: str) -> None:
+        """Live caption: Sarvam's finished segments so far, while the user is still talking. The final
+        `user-transcription` replaces it. Called synchronously by the recognizer, so the send is a task."""
+        self._captions.append(asyncio.create_task(self._bot.send("user-caption", {"text": text})))
+
+    async def _flush_captions(self) -> None:
+        # Awaited before user-transcription is sent, so a late caption can't overwrite the final text.
+        captions, self._captions = self._captions, []
+        for result in await asyncio.gather(*captions, return_exceptions=True):
+            if isinstance(result, Exception):
+                log.warning("Caption send failed in %s: %r", self._bot.room_name, result)
 
     async def _on_mic(self, pcm: bytes) -> None:
         self._mic.put_nowait(pcm)
@@ -209,6 +231,7 @@ class VoiceSession:
             log.warning("STT socket lost in %s; reconnecting and resending %d frames", self._bot.room_name, len(utterance))
             await self._recognizer.close()
             self._recognizer = self._new_recognizer()
+            self._recognizer.on_partial = self._caption
             await self._recognizer.start()
             for frame in utterance:
                 await self._recognizer.write(frame)

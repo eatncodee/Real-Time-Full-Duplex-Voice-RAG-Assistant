@@ -51,6 +51,15 @@ MUTATIONS = {
         "        if failed_at is not None and record_heard and self._on_heard and feeder:",
         "        if False:",
     ),
+    # Phase 7: live captions.
+    "no captions after an STT reconnect": (
+        "            self._recognizer = self._new_recognizer()\n            self._recognizer.on_partial = self._caption\n",
+        "            self._recognizer = self._new_recognizer()\n",
+    ),
+    "captions not flushed before the transcript": (
+        "        await self._flush_captions()\n        self.turns += 1",
+        "        self.turns += 1",
+    ),
     "heard recorded when the reply never started": (
         "        if failed_at is not None and record_heard and self._on_heard and feeder:",
         "        if failed_at is not None and record_heard and self._on_heard:",

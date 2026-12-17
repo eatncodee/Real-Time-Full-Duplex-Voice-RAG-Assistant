@@ -88,7 +88,7 @@ async def main() -> None:
         return on_text
 
     room.on("track_subscribed", on_track)
-    for topic in ("state", "user-transcription", "bot-transcription", "metrics"):
+    for topic in ("state", "user-caption", "user-transcription", "bot-transcription", "metrics"):
         room.register_text_stream_handler(topic, handler(topic))
     await room.connect(session["url"], session["token"])
     mic = rtc.AudioSource(MIC_RATE, 1)
@@ -147,6 +147,13 @@ async def main() -> None:
         metrics = {k: v for _, t, d in new if t == "metrics" for k, v in d.items() if k != "turn"}
         heard = [a for a in loud_audio_at if a > last_speech_sent]
         print(f"turn {turn}: states {states(before)}")
+        captions = [(at, d["text"]) for at, t, d in new if t == "user-caption"]
+        transcribed_at = next((at for at, t, _ in new if t == "user-transcription"), None)
+        for at, text in captions:
+            when = f"{(at - last_speech_sent) * 1000:+.0f} ms from the last speech frame" if last_speech_sent else ""
+            print(f"  caption: {text!r} {when}")
+        if transcribed_at and any(at > transcribed_at for at, _ in captions):
+            failures.append(f"turn {turn}: a caption arrived after the final transcript")
         print(f"  heard:   {transcript!r}")
         print(f"  replied: {reply!r}")
         print(f"  server:  {metrics}")

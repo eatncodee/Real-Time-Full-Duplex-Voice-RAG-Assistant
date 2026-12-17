@@ -112,6 +112,8 @@ async def test_streams_audio_and_joins_segments(sarvam):
     assert partials == ["hello", "hello नमस्ते दुनिया"]
     assert fake.headers["Api-Subscription-Key"] == "key-123"
     assert "input_audio_codec=pcm_s16le" in fake.query and "sample_rate=16000" in fake.query
+    # Without it Sarvam sends one segment after the user stops, and live captions never show (Phase 7).
+    assert "high_vad_sensitivity=true" in fake.query
     assert [base64.b64decode(a["data"]) for a in fake.audio] == [b"\x01\x00" * 160, b"\x02\x00" * 160]
     assert fake.audio[0]["sample_rate"] == "16000"
     assert fake.flushes == 1
