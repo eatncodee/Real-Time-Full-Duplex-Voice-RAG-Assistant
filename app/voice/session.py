@@ -7,28 +7,33 @@ Port of the turn loop in Trovex's driver/roomDriver.ts, minus the course logic:
   slow DNS lookup) is never on the path from end of speech to transcript.
 - While the bot speaks, mic audio is dropped (half-duplex). Phase 5 replaces that with barge-in.
 
-The reply comes from `respond`, an async iterator of text deltas. Phase 4 plugs the RAG brain in there.
+The reply comes from `respond`: text deltas, plus Searching when the model searches the documents (a filler
+line is spoken then if nothing has been said yet). The route plugs in Brain.respond; tests use repeat_back.
 """
 
 import asyncio
 import logging
+import random
 import time
 from collections import deque
 from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Protocol
 
+from app.services.fillers import FILLERS
+from app.voice.events import Fallback, Searching
 from app.voice.stt.base import SAMPLE_RATE as MIC_SAMPLE_RATE
 from app.voice.stt.base import SpeechRecognizer, SttError
 from app.voice.text.sentences import SentenceChunker
+from app.voice.text.tts_clean import clean_text_for_tts
 from app.voice.tts.base import Reply, SpeechSynthesizer, TtsError
 from app.voice.vad.silero import SileroVad, VadEventType
 
 log = logging.getLogger(__name__)
 
-GREETING = "Hi! I'm listening. Say something and I'll repeat it back."
+GREETING = "Hi! Ask me anything, including about your documents."
 PREROLL_MS = 300
 
-Responder = Callable[[str], AsyncIterator[str]]
+Responder = Callable[[str], AsyncIterator[str | Searching]]
 
 
 class Transport(Protocol):
@@ -45,7 +50,7 @@ class Transport(Protocol):
 
 
 async def repeat_back(text: str) -> AsyncIterator[str]:
-    """Phase 3 stand-in for the brain."""
+    """A responder without an LLM, for tests."""
     yield f"You said: {text}"
 
 
@@ -180,10 +185,7 @@ class VoiceSession:
                 if first_audio:
                     first_audio = False
                     await self._bot.send("state", {"state": "speaking"})
-                    if self.turns:
-                        ms = (time.perf_counter() - self._speech_end) * 1000
-                        log.info("turn %d in %s: first audio %.0f ms after end of speech", self.turns, self._bot.room_name, ms)
-                        await self._bot.send("metrics", {"turn": self.turns, "speech_end_to_first_audio_ms": round(ms)})
+                    await self._metric("speech_end_to_first_audio_ms")
                 await self._bot.play(chunk.pcm)
             await feeder
             finished = True
@@ -198,17 +200,28 @@ class VoiceSession:
             if reply and not finished:
                 await reply.cancel()
 
-    async def _feed(self, reply: Reply, deltas: AsyncIterator[str]) -> None:
+    async def _feed(self, reply: Reply, deltas: AsyncIterator[str | Searching]) -> None:
         chunker = SentenceChunker()
         pushed = 0
+        first_text = True
         try:
             async for delta in deltas:
+                if isinstance(delta, Searching):
+                    await self._metric("speech_end_to_search_ms")
+                    # Say what is already written, or a filler if nothing is, while the search and the second
+                    # LLM call run (~2-3 s of silence otherwise). The answer continues in the same reply.
+                    for sentence in chunker.flush():
+                        pushed += await self._push(reply, sentence)
+                    if not pushed:
+                        pushed += await self._push(reply, random.choice(FILLERS))
+                    continue
+                if first_text and delta.strip() and not isinstance(delta, Fallback):
+                    first_text = False
+                    await self._metric("speech_end_to_first_text_ms")
                 for sentence in chunker.push(delta):
-                    await self._push(reply, sentence)
-                    pushed += 1
+                    pushed += await self._push(reply, sentence)
             for sentence in chunker.flush():
-                await self._push(reply, sentence)
-                pushed += 1
+                pushed += await self._push(reply, sentence)
             if pushed:
                 await reply.end()
             else:
@@ -222,9 +235,21 @@ class VoiceSession:
             if aclose:
                 await aclose()
 
-    async def _push(self, reply: Reply, sentence: str) -> None:
-        await reply.push(sentence)
-        await self._bot.send("bot-transcription", {"text": sentence})
+    async def _push(self, reply: Reply, sentence: str) -> bool:
+        spoken = clean_text_for_tts(sentence)
+        if not spoken:
+            return False
+        await reply.push(spoken)
+        await self._bot.send("bot-transcription", {"text": spoken})
+        return True
+
+    async def _metric(self, name: str) -> None:
+        """Sends the time since this turn's end of speech. Not for the greeting (turn 0)."""
+        if not self.turns:
+            return
+        ms = (time.perf_counter() - self._speech_end) * 1000
+        log.info("turn %d in %s: %s %.0f", self.turns, self._bot.room_name, name, ms)
+        await self._bot.send("metrics", {"turn": self.turns, name: round(ms)})
 
     def _prepare_recognizer(self) -> None:
         async def open_one() -> SpeechRecognizer:

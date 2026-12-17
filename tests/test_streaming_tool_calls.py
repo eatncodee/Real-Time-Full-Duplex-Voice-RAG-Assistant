@@ -129,3 +129,37 @@ async def test_arguments_split_across_deltas_are_joined(monkeypatch):
     await streaming.stream_rag_response("q", [])
 
     assert searched == ["x"]
+
+
+
+class FakeWebSocket:
+    def __init__(self):
+        self.sent = []
+
+    async def send_json(self, data):
+        self.sent.append(data)
+
+
+async def test_old_route_sends_generating_after_the_search_even_if_the_answer_then_fails(monkeypatch):
+    # Review finding: "Generating answer" moved to the first answer text and vanished on the failure path.
+    calls = []
+
+    async def create(**kwargs):
+        calls.append(kwargs)
+        if len(calls) == 1:
+            return FakeStream([chunk(tool_calls=[tool_call("search_documents", '{"query": "q"}')])])
+        raise RuntimeError("429")
+
+    monkeypatch.setattr(streaming.client.chat.completions, "create", create)
+    monkeypatch.setattr(streaming, "search_documents", lambda q: "doc")
+    ws = FakeWebSocket()
+
+    result = await streaming.stream_rag_response("q", [], websocket=ws)
+
+    assert [m.get("message", m["type"]) for m in ws.sent] == [
+        "Processing your question...",
+        "🔍 Searching documents...",
+        "✨ Generating answer...",
+        "Error: 429",
+    ]
+    assert result["error"] == "429"

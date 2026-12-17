@@ -252,3 +252,67 @@ Not checked: speaking to it yourself in Chrome. The browser pane blocks the mic.
 - The half-duplex test didn't send audio while the bot spoke. The check script raised KeyError on a turn missing a state. The Silero model loaded lazily on the event loop; it now loads at startup. CLAUDE.md drifted from AGENTS.md, and `tests/test_repo_docs.py` now guards that.
 
 `uv run pytest` → 92 passed. The live 3-turn check passed twice after the fixes: reply heard 1.18–1.66 s after the last word, with one outlier at 2.09 s (turn 1 of the last run: `speaking` arrived at 1.15 s, so the extra ~0.9 s was between the bot queuing audio and loud audio reaching the client; not investigated further).
+
+## 2026-12-17 — Phase 4: the RAG brain in the voice loop
+
+**Built:**
+- `stream_answer` in `app/services/streaming.py`. The old route's `stream_rag_response` now wraps it; its 5 tests pass unchanged.
+- `app/voice/events.py` (`Searching`) and `app/voice/brain.py` (`Brain`).
+- The filler, TTS cleaning and new metrics in `session.py`.
+- The route now uses `Brain().respond`.
+- `latency_tests/brain_latency.py`.
+- The turn check accepts Devanagari transcripts, fails on an apology-only reply, waits 60 s per turn, and pauses 5 s between turns.
+
+**Live result** (`livekit_turn_check.py golden_test.wav 3`, the full Hinglish question about LeetCode): PASS, 3 of 3.
+- Sarvam wrote the question in Devanagari, and Gemini answered in Hindi from the resume: 1000+ problems, peak rating 1735, and advice to focus on harder problems.
+- Turn 1 searched, and the filler ("Sure, let me check that for you.") played first.
+- Turns 2 and 3 answered from history without searching again.
+
+| Turn | Transcript | Search decided | Filler / first audio (server) | First answer text (server) | First audio heard (client, from last word) |
+|---|---|---|---|---|---|
+| 1 | 321 ms | 5322 ms | 5454 ms | 10132 ms | 7162 ms |
+| 2 | 287 ms | — | 4192 ms | 4016 ms | 6185 ms |
+| 3 | 238 ms | — | 3244 ms | 3070 ms | 4465 ms |
+
+An earlier run of the same check gave: search at 1471 ms, filler audio at 1584 ms, answer text at 5049 ms; a no-search turn had answer audio at 2150 ms. Everything except Gemini is now small: VAD 700 ms, transcript 0.24–0.32 s, embedding search ~0.45 s, TTS ~0.15 s. **Gemini's response time is now the whole story, and on this key it swings a lot.**
+
+**Where the time goes on a document question** (traced inside `stream_answer`, DNS warm):
+- First call to the tool decision: 1.0–1.9 s.
+- Search: 0.45–0.9 s. That's the Gemini embedding API; the Chroma query itself takes 2–8 ms.
+- Second call to its first text: 0.45–1.5 s.
+- With cold DNS, the second call took **7–8 s**: the router DNS stall from Phase 2 again, now on `generativelanguage.googleapis.com`.
+
+**Thinking (`reasoning_effort`), honestly:**
+- The first `brain_latency.py` run (3 each) showed default 9.5 s, `low` 10.2 s and `none` 4.1 s to the first sentence on the document question.
+- A later interleaved run (8 each, first call only) showed `none` with a median of 2.0 s (0.83–4.6 s) and the default 1.1 s (0.74–3.4 s).
+- Usage reports no reasoning tokens either way, so I can't confirm what the setting does.
+- Conclusion: the free tier's jitter is bigger than any thinking effect I can measure. `none` stays, because it can't add thinking time. The claimed speedup is withdrawn.
+
+**Gemini empty answers:** in a trace, two follow-up calls in a row streamed only `stop`, with no text and no tool call. Before the fix, a voice turn would have played the filler and then gone silent. Now a call that produces nothing is retried once. Live, 1 of 8 follow-ups was empty and the retry recovered it. If it fails again, or Gemini errors (for example the free tier's HTTP 429, hit during these measurements at 15 requests per minute), the brain says `NO_ANSWER` instead of going silent. Tests: `tests/voice/test_brain.py`; the retry tests fail with `EMPTY_ANSWER_ATTEMPTS = 1`.
+
+**Hindi TTS:** Cartesia `sonic-3` with no language set speaks Devanagari correctly. A round trip through Sarvam gave similarity 0.98, against 0.92 with `language="hi"` and 0.93 with `"en"`. English text read with no language: 0.92. No change needed.
+
+**`gemini-2.5-flash-lite`:** the first call was ~1.0 s, but it answered without searching in 2 of 3 document questions. That's a correctness loss, so it isn't used.
+
+`uv run pytest` → 106 passed.
+
+Not checked: you asking it questions in Chrome, and answer quality beyond these resume questions.
+
+**Independent review:** it found nothing serious in history handling, trimming, the retry or the generator cleanup. Six findings, all fixed with tests:
+1. The old route's "✨ Generating answer..." moved to the first answer text and was lost on the error and empty paths. It is now sent from an `after_search` callback; the reviewer's side-by-side script shows identical messages to HEAD in all 3 scenarios.
+2. With only markdown pending before the search (`**`), no filler was spoken: the check ran before cleaning. This test fails on the old logic.
+3. `Brain(max_turns=1)` raised IndexError.
+4. The apology test passed even with the wrong retry count, because a fake running out of responses was turned into an apology. The fake now raises a `BaseException`.
+5. The apology counted as LLM first-text latency.
+6. A failed turn left history ending on a user or tool message; the apology is now recorded.
+
+**Per-call LLM timing is logged now** (`LLM call 1: … ms`, `search: … ms`, `LLM call 2: first chunk after … ms`). Final live run, document question:
+- Gemini call 1: 1716 ms.
+- Search: 897 ms.
+- Call 2 first chunk: 1161 ms.
+- From end of speech: search decided at 1981 ms, filler audio at 2093 ms, answer text at 4042 ms. On the client, the filler was heard 3.2 s after the last word.
+- No-search turn: answer audio 1583 ms after end of speech (server), heard 2.6 s after the last word (client).
+
+The 5–6 s tool decisions in earlier live runs were Gemini's own variance; the server code adds nothing to it.
+
+`uv run pytest` → 111 passed.

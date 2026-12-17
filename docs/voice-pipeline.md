@@ -136,8 +136,28 @@ SentenceChunker ◄────────────────────�
   - The next turn's socket opens at end of speech, while this turn is answered. Sarvam keeps an idle socket open for at least 200 s (tested at 5/30/90/200 s). If the socket is dead anyway, the first write fails, and the session reconnects once and resends the utterance.
   - An STT or TTS failure skips the turn and the session keeps listening. An unfinished reply is cancelled. A reply with no text is cancelled rather than ended, because ending an empty Cartesia context waits for audio that never comes.
   - Half-duplex: `bot.on_audio` is unset while the bot speaks, so the mic is dropped. Barge-in is Phase 5.
-  - `respond(text)` is an async iterator of text deltas. Phase 3 uses `repeat_back` ("You said: …"); Phase 4 plugs the RAG brain in.
+  - `respond(text)` is an async iterator of text deltas plus `Searching`. The route plugs in `Brain.respond` (below); tests use `repeat_back`.
 - States on the `state` topic: `speaking` (first audio of a reply) → `listening` → `hearing` (VAD start) → `processing` (VAD end) → `speaking` … Other topics: `user-transcription` `{text, language}`, `bot-transcription` `{text}` per sentence, and `metrics` `{turn, speech_end_to_transcript_ms}` / `{turn, speech_end_to_first_audio_ms}`.
+
+## The brain (Phase 4)
+
+```
+transcript ─► Brain.respond ─► stream_answer(history) ── call 1 (tools) ──► text deltas ─────────────► SentenceChunker ─► Cartesia
+                                        └─ tool call ─► yield Searching ─► session: pending text, or a filler line ─┘
+                                                      └─► searches (to_thread, concurrent) ─► call 2 ─► text deltas ──┘
+```
+
+- `app/services/streaming.py` `stream_answer`: the one Gemini code path. The old WebSocket route's `stream_rag_response` is now a thin wrapper around it, with the same messages, history and return value.
+  - A call that streams neither text nor a tool call is asked once more. Live, about 1 in 8 follow-up answers after a search came back as a bare `stop`.
+- `app/voice/brain.py` `Brain`: one per session. It replaces the old route's global `user_histories`.
+  - It uses a speak-aloud system prompt: plain sentences, no markdown, 1–3 sentences.
+  - History is trimmed to the last 10 user turns, cut only at a user message, so a tool call always stays with its result.
+  - What was said is stored as the assistant message, with "…" if the reply was dropped partway.
+  - If the LLM fails, or answers with nothing, before any text, it says `NO_ANSWER` ("Sorry, I couldn't come up with an answer just now…") instead of going silent. This covers the free tier's HTTP 429.
+  - `reasoning_effort="none"` (thinking off). See progress.md for why the measured gain is uncertain.
+- The session speaks a random line from `app/services/fillers.py` on `Searching`, but only if nothing has been said yet. The answer continues in the same Cartesia reply, so there is no gap or second connection. Every sentence goes through `clean_text_for_tts`.
+- Cartesia speaks Devanagari Hindi correctly with no language set. A round trip through Sarvam heard it back at 0.98 similarity. Setting `language="hi"` didn't help (0.92).
+- New metrics: `speech_end_to_first_text_ms` (LLM's first text) and `speech_end_to_search_ms`.
 
 ## Barge-in *(planned, Phase 5)*
 
@@ -149,6 +169,7 @@ SentenceChunker ◄────────────────────�
 uv run pytest                                                   # all unit/contract tests (no network)
 uv run python latency_tests/stt_stream_latency.py [wav] [frame_ms] [model]
 uv run python latency_tests/tts_stream_latency.py [out.wav]
+uv run python latency_tests/brain_latency.py [runs] [efforts]           # Gemini + search, no audio (mind the 15/min quota)
 uv run uvicorn app.main:app --port 8000 && uv run python latency_tests/livekit_turn_check.py [wav] [turns] [expect]
 uv run uvicorn app.main:app --port 8000 && uv run python latency_tests/baseline_ws_latency.py [wav] [runs]
 ```

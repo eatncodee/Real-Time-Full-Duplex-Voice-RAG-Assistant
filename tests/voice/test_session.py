@@ -378,3 +378,77 @@ async def test_reply_text_is_sent_to_tts_sentence_by_sentence(text):
     await bot.wait_for(lambda: bot.states().count("listening") == 2)
     await stop(task)
     assert " ".join(synth.replies[1].texts) == text
+
+
+def scripted_reply(*events):
+    async def respond(_text):
+        for event in events:
+            yield event
+
+    return respond
+
+
+async def run_one_turn(respond):
+    bot = FakeBot()
+    synth = FakeSynthesizer()
+    _, task = await start(bot, Recognizers("question"), respond=respond, synthesizer=synth)
+    await bot.say(SPEECH + SILENCE_1S)
+    await bot.wait_for(lambda: bot.states().count("listening") == 2)
+    await stop(task)
+    return bot, synth.replies[1].texts
+
+
+async def test_a_search_with_nothing_said_yet_speaks_a_filler_then_the_answer_in_one_reply():
+    from app.services.fillers import FILLERS
+    from app.voice.events import Searching
+
+    bot, texts = await run_one_turn(scripted_reply(Searching(["q"]), "He solved ", "400 problems."))
+
+    assert texts[0] in FILLERS
+    assert texts[1:] == ["He solved 400 problems."]
+    metrics = {k for t, d in bot.sent if t == "metrics" for k in d}
+    assert {"speech_end_to_search_ms", "speech_end_to_first_text_ms", "speech_end_to_first_audio_ms"} <= metrics
+
+
+async def test_text_written_before_the_search_is_spoken_instead_of_a_filler():
+    from app.voice.events import Searching
+
+    _, texts = await run_one_turn(scripted_reply("Let me look that up", Searching(["q"]), "It is 400."))
+
+    assert texts == ["Let me look that up", "It is 400."]
+
+
+async def test_no_filler_once_a_sentence_was_already_spoken():
+    from app.voice.events import Searching
+
+    _, texts = await run_one_turn(scripted_reply("Sure, checking your documents now. ", Searching(["q"]), "It is 400."))
+
+    assert texts == ["Sure, checking your documents now.", "It is 400."]
+
+
+async def test_markdown_is_cleaned_before_tts_and_empty_sentences_are_skipped():
+    bot, texts = await run_one_turn(scripted_reply("**The bold answer is here.**\n", "### \n", "See https://x.y now."))
+
+    assert texts == ["The bold answer is here.", "See now."]
+    assert ("bot-transcription", {"text": "The bold answer is here."}) in bot.sent
+
+
+async def test_a_filler_is_still_spoken_when_the_text_before_the_search_is_only_markdown():
+    # Review finding: a pending "**" counted as text, then cleaned to nothing: silence during the search.
+    from app.services.fillers import FILLERS
+    from app.voice.events import Searching
+
+    _, texts = await run_one_turn(scripted_reply("**", Searching(["q"]), "It is 400."))
+
+    assert texts[0] in FILLERS and texts[1:] == ["It is 400."]
+
+
+async def test_the_apology_does_not_count_as_llm_first_text():
+    from app.voice.brain import NO_ANSWER
+
+    bot, texts = await run_one_turn(scripted_reply(NO_ANSWER))
+
+    assert " ".join(texts) == NO_ANSWER
+    metrics = {k for t, d in bot.sent if t == "metrics" for k in d}
+    assert "speech_end_to_first_text_ms" not in metrics
+    assert "speech_end_to_first_audio_ms" in metrics

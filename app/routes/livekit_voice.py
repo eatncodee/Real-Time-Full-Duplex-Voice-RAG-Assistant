@@ -10,7 +10,8 @@ from fastapi.responses import FileResponse
 
 from app.config import settings
 from app.voice.livekit_bot import LiveKitBot, participant_token
-from app.voice.session import VoiceSession, repeat_back
+from app.voice.brain import Brain
+from app.voice.session import VoiceSession
 from app.voice.stt.sarvam_stream import SarvamStreamingRecognizer
 from app.voice.tts.cartesia_stream import CartesiaStreamingSynthesizer
 
@@ -83,7 +84,7 @@ async def _run(bot: LiveKitBot, synthesizer: CartesiaStreamingSynthesizer) -> No
         if not bot.user_joined.is_set() or bot.user_left.is_set():
             log.info("No user mic in %s (left early or none within %ss)", bot.room_name, USER_JOIN_TIMEOUT_S)
             return
-        voice = VoiceSession(bot, synthesizer, lambda: SarvamStreamingRecognizer(settings.SARVAM_API_KEY), repeat_back)
+        voice = VoiceSession(bot, synthesizer, lambda: SarvamStreamingRecognizer(settings.SARVAM_API_KEY), Brain().respond)
         session = asyncio.create_task(voice.run())
         left = asyncio.create_task(bot.user_left.wait())
         try:

@@ -20,3 +20,7 @@
 - VAD silence is timed from its first chunk below `threshold - 0.15`; in-between chunks count toward it, as in Silero's VADIterator. Check: `tests/voice/test_silero_vad.py` (scripted-probability tests).
 - A test must exercise what its name claims (feed audio while the bot speaks, fail mid-utterance, not just on frame one). Before trusting a test, break the code on purpose and see it fail.
 - Keep `CLAUDE.md` identical to `AGENTS.md`. Check: `tests/test_repo_docs.py`.
+- Gemini sometimes streams an empty answer (just `stop`). Retry a call once when it produced neither text nor a tool call, and if the LLM still gives nothing or errors (429 on the free tier), speak `NO_ANSWER` and record it in history. Check: `tests/voice/test_brain.py` (empty/apology tests).
+- Test fakes must fail loudly on unexpected calls with a `BaseException`, so the code's own error handling can't turn them into a passing result. Check: `RanDry` in `tests/voice/test_brain.py`.
+- Don't claim a latency win from a few runs on a jittery API. Interleave the variants, run 8 or more each, and report the spread (the thinking-setting claim was withdrawn this way). Check: `latency_tests/brain_latency.py`; per-call `LLM call …` logs on the server.
+- A refactor of a shared path must keep the old caller's observable behaviour on its failure paths too, not only the happy path. Check: `tests/test_streaming_tool_calls.py::test_old_route_sends_generating_after_the_search_even_if_the_answer_then_fails`.

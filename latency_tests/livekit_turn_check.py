@@ -3,7 +3,8 @@
 
 Starts a session through the API, joins as the user, waits for the greeting to finish, then says a WAV
 TURNS times (each followed by silence) and records everything the bot sends. Each turn must produce the
-state sequence hearing → processing → speaking → listening, a transcript containing EXPECT, and bot audio.
+state sequence hearing → processing → speaking → listening, a transcript containing EXPECT (alternatives
+separated by "|": Sarvam may write Hinglish in Devanagari), a reply that isn't the brain's apology, and bot audio.
 
 Timings per turn:
 - server: VAD end of turn → transcript, and → first reply audio (the bot's own clock, from the metrics topic)
@@ -24,6 +25,9 @@ from pathlib import Path
 
 import numpy as np
 from livekit import rtc
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from app.voice.brain import NO_ANSWER  # noqa: E402
 
 API = "http://localhost:8000"
 MIC_RATE = 16000
@@ -47,7 +51,9 @@ def end_of_speech(pcm: np.ndarray) -> int:
 async def main() -> None:
     wav = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).parent / "golden_test_short.wav"
     turns = int(sys.argv[2]) if len(sys.argv) > 2 else 2
-    expect = (sys.argv[3] if len(sys.argv) > 3 else "problem solver").lower()
+    # Pause between turns: a document question is 2 Gemini requests, and the free tier allows 15 a minute.
+    gap_s = 5
+    expect = (sys.argv[3] if len(sys.argv) > 3 else "problem solver|प्रॉब्लम").lower().split("|")
     with wave.open(str(wav), "rb") as wf:
         assert wf.getframerate() == MIC_RATE and wf.getnchannels() == 1
         speech = np.frombuffer(wf.readframes(wf.getnframes()), dtype=np.int16)
@@ -126,9 +132,10 @@ async def main() -> None:
         stop = asyncio.Event()
         alive = asyncio.create_task(keep_mic_alive(stop))
         try:
-            await wait_until(lambda: states(before)[-1:] == ["listening"], 30)
+            # A spoken RAG answer can run 20 s or more.
+            await wait_until(lambda: states(before)[-1:] == ["listening"], 60)
         except TimeoutError:
-            failures.append(f"turn {turn}: no reply within 30 s (states: {states(before)})")
+            failures.append(f"turn {turn}: not back to listening within 60 s (states: {states(before)})")
             break
         finally:
             stop.set()
@@ -150,10 +157,14 @@ async def main() -> None:
             print("  client:  after the last speech frame: " + ", ".join(stages))
         if states(before) != ["hearing", "processing", "speaking", "listening"]:
             failures.append(f"turn {turn}: states {states(before)}")
-        if expect not in transcript.lower():
+        if not any(e in transcript.lower() for e in expect):
             failures.append(f"turn {turn}: transcript is missing {expect!r}")
+        if not reply or NO_ANSWER in reply:
+            failures.append(f"turn {turn}: no real answer ({reply!r})")
         if not heard:
             failures.append(f"turn {turn}: no reply audio")
+        if turn < turns:
+            await asyncio.sleep(gap_s)
 
     await room.disconnect()
     if not loud_audio_at:
