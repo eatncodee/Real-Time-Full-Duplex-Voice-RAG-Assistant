@@ -84,7 +84,10 @@ async def _run(bot: LiveKitBot, synthesizer: CartesiaStreamingSynthesizer) -> No
         if not bot.user_joined.is_set() or bot.user_left.is_set():
             log.info("No user mic in %s (left early or none within %ss)", bot.room_name, USER_JOIN_TIMEOUT_S)
             return
-        voice = VoiceSession(bot, synthesizer, lambda: SarvamStreamingRecognizer(settings.SARVAM_API_KEY), Brain().respond)
+        brain = Brain()
+        voice = VoiceSession(
+            bot, synthesizer, lambda: SarvamStreamingRecognizer(settings.SARVAM_API_KEY), brain.respond, on_heard=brain.heard
+        )
         session = asyncio.create_task(voice.run())
         left = asyncio.create_task(bot.user_left.wait())
         try:

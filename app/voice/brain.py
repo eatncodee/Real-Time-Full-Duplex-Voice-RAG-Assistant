@@ -63,10 +63,18 @@ class Brain:
                 yield NO_ANSWER
             finished = True
         finally:
-            # Also when the reply is dropped partway (TTS failure, later barge-in): the model should know what
-            # it had started to say. Phase 5 cuts this down to what was actually heard.
+            # Also when the reply is dropped partway: the model should know what it had started to say. On
+            # barge-in the session then cuts this down to what was actually heard (heard()).
             if said:
                 self.history.append({"role": "assistant", "content": said if finished else said.rstrip() + "…"})
+
+    def heard(self, text: str) -> None:
+        """Called after the user interrupted the last reply: keep only what they heard of it."""
+        if self.history and self.history[-1]["role"] == "assistant" and self.history[-1].get("content"):
+            self.history[-1] = {"role": "assistant", "content": text}
+        else:
+            # Interrupted before the model said anything (while it thought or searched).
+            self.history.append({"role": "assistant", "content": text})
 
     def _trim(self) -> None:
         """Keeps the last max_turns - 1 turns, making room for the one about to be added."""

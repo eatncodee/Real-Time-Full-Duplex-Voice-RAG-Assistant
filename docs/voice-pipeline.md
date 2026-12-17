@@ -120,7 +120,7 @@ text topics ◄── bot.send(topic, json)         client topics ──► bot.
 - Logging: `app.*` loggers at INFO ("Bot joined room …", "Bot left room …"). The `livekit` logger is at ERROR because libwebrtc logs every ICE candidate it skips as a warning. A few "codec collision" errors from libwebrtc still show up at session start; audio works despite them.
 - `latency_tests/livekit_turn_check.py` is the end-to-end check: a scripted user joins through the API, waits for the greeting, says a WAV N times, and checks every turn's states, transcript and reply audio. (Phase 2's echo probe and its check were replaced by it.)
 
-## VAD and the turn loop (Phase 3, half-duplex)
+## VAD and the turn loop (Phase 3)
 
 ```
 mic 20 ms frames ─► SileroVad ──START──► send 300 ms pre-roll + every frame ─► Sarvam socket (opened ahead of time)
@@ -135,7 +135,7 @@ SentenceChunker ◄────────────────────�
   - STT gets audio only from speech start (plus 300 ms pre-roll), so Sarvam isn't sent silence.
   - The next turn's socket opens at end of speech, while this turn is answered. Sarvam keeps an idle socket open for at least 200 s (tested at 5/30/90/200 s). If the socket is dead anyway, the first write fails, and the session reconnects once and resends the utterance.
   - An STT or TTS failure skips the turn and the session keeps listening. An unfinished reply is cancelled. A reply with no text is cancelled rather than ended, because ending an empty Cartesia context waits for audio that never comes.
-  - Half-duplex: `bot.on_audio` is unset while the bot speaks, so the mic is dropped. Barge-in is Phase 5.
+  - While the bot speaks, the mic is watched for barge-in (below). `barge_in=False` keeps the old half-duplex behaviour.
   - `respond(text)` is an async iterator of text deltas plus `Searching`. The route plugs in `Brain.respond` (below); tests use `repeat_back`.
 - States on the `state` topic: `speaking` (first audio of a reply) → `listening` → `hearing` (VAD start) → `processing` (VAD end) → `speaking` … Other topics: `user-transcription` `{text, language}`, `bot-transcription` `{text}` per sentence, and `metrics` `{turn, speech_end_to_transcript_ms}` / `{turn, speech_end_to_first_audio_ms}`.
 
@@ -159,9 +159,34 @@ transcript ─► Brain.respond ─► stream_answer(history) ── call 1 (too
 - Cartesia speaks Devanagari Hindi correctly with no language set. A round trip through Sarvam heard it back at 0.98 similarity. Setting `language="hi"` didn't help (0.92).
 - New metrics: `speech_end_to_first_text_ms` (LLM's first text) and `speech_end_to_search_ms`.
 
-## Barge-in *(planned, Phase 5)*
+## Barge-in (Phase 5)
 
-`playout.py`, VAD kept on while speaking, `clear_playout()`, history cut to what was heard. The plan (§5) has the details.
+```
+reply playing ─► mic ─► barge-in VAD (threshold 0.7) ── voiced_ms ≥ 300 ──► interrupt:
+                  └─► carry: last 1 s of mic                     1. position = queued bytes − queued_ms (read BEFORE clearing)
+                                                                 2. clear_playout()  ← audio stops here
+                                                                 3. cancel the Cartesia reply and the LLM feeder
+                                                                 4. player ends on its own (never cancelled inside capture_frame)
+                                                                 5. on_heard(sentences fully played + "…") → Brain.heard
+                                                                 6. send `interrupted` {heard}
+next _listen: carry + frames since ─► normal VAD / pre-roll / STT ─► the interrupting words are the next turn
+```
+
+- Barge-in is watched for during the whole reply, from the first LLM token to the last of playout, including the filler and the silent wait for the answer. Talking during the search cancels it.
+- `SileroVad.voiced_ms` counts speech-level chunks since the last silent one. 300 ms of voice is needed, so a cough (one short burst) doesn't interrupt. This relies on the browser's echo cancellation; a scripted client has no echo.
+- `_Playback` records each TTS segment's text and where its audio ends in the queued byte stream. Heard = segments whose end is at or before `queued bytes − queued_ms`. A segment counts as whole only once a later segment has started or the reply has ended.
+- `Brain.heard(text)` replaces the last assistant message with what was heard, or appends it if the model had said nothing yet. Next turn, the model knows where it was cut off.
+- Topic `interrupted` → `{heard}`.
+
+**Measured over LiveKit Cloud** (`latency_tests/livekit_barge_in_check.py`, talking over the answer itself, 3 runs):
+
+| | |
+|---|---|
+| `interrupted` sent | 485–582 ms after the user starts talking |
+| bot audio stops at the client | **529–634 ms** after the user starts talking |
+| server: barge-in detected → playback cleared | 3–11 ms |
+
+That is above the plan's 300 ms target, by design. 320 ms of voiced speech is required before interrupting, and the rest is the trip through LiveKit. `BARGE_IN_MS` is the knob: 200 ms would stop ~120 ms sooner, at more risk of false interruptions.
 
 ## Running the checks
 
@@ -171,6 +196,7 @@ uv run python latency_tests/stt_stream_latency.py [wav] [frame_ms] [model]
 uv run python latency_tests/tts_stream_latency.py [out.wav]
 uv run python latency_tests/brain_latency.py [runs] [efforts]           # Gemini + search, no audio (mind the 15/min quota)
 uv run uvicorn app.main:app --port 8000 && uv run python latency_tests/livekit_turn_check.py [wav] [turns] [expect]
+uv run python latency_tests/livekit_barge_in_check.py [question.wav] [interruption.wav]   # server running
 uv run uvicorn app.main:app --port 8000 && uv run python latency_tests/baseline_ws_latency.py [wav] [runs]
 ```
 The latency scripts call the real Sarvam/Cartesia/Gemini APIs with the keys in `.env`.

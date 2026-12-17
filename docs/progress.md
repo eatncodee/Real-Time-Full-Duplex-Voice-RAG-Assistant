@@ -316,3 +316,53 @@ Not checked: you asking it questions in Chrome, and answer quality beyond these 
 The 5–6 s tool decisions in earlier live runs were Gemini's own variance; the server code adds nothing to it.
 
 `uv run pytest` → 111 passed.
+
+## 2026-12-17 — Phase 5: barge-in
+
+**Built:**
+- `SileroVad.voiced_ms`.
+- In `VoiceSession`: the barge-in watcher, `_interrupt`, the carry into the next turn, `_Playback` for heard-text tracking, and the `on_heard` hook.
+- `Brain.heard`.
+- The route wires `brain.heard` in.
+- `latency_tests/livekit_barge_in_check.py`.
+- The test FakeBot now models playout: it blocks at 2 s queued like LiveKit, and `clear_playout` drops what's queued.
+
+**Unit tests** (fakes; playout sped up 5–10×):
+- Talking over a reply stops it; nothing stays queued; the interrupting words become the next turn's transcript.
+- History keeps exactly the fully played sentences: interrupting at ~1.6 s of a reply whose sentence 1 ends at 1.25 s and sentence 2 at 2.25 s keeps `"First sentence of the answer.…"`.
+- A 200 ms burst doesn't interrupt.
+- Interrupting during the search closes the brain's generator.
+- Two interruptions in a row.
+- No audio is played after the interruption.
+- The suite passed 3 runs in a row (120 tests).
+
+**Live over LiveKit Cloud**, talking over the answer (not the filler), 3 runs, all PASS:
+
+| Run | `interrupted` after user onset | Bot audio stopped at client | Server: detection → cleared | Heard |
+|---|---|---|---|---|
+| 1 | 496 ms | 540 ms | 11 ms | the filler |
+| 2 | 485 ms | 529 ms | 5 ms | the filler |
+| 3 | 582 ms | 634 ms | 3 ms | filler + first answer sentence |
+
+In every run, the interruption ("Is Rudraksh a good problem solver…") was transcribed and answered as the next turn.
+
+Two earlier runs talked over the filler, or over the silent wait before the answer. One stopped at 663 ms. The other had nothing audible to stop, and barge-in correctly cancelled the pending answer.
+
+**Measurement bugs in my own check, fixed before these numbers:**
+- I took the first gap in the audio as "stopped". A pause inside speech, or the next answer, fooled it: it reported 7660 ms and 133 ms for real stops of about 600 ms.
+- It now uses the last audio span that began before `interrupted`, and prints the spans.
+
+**Against the plan's < 300 ms target:** 530–630 ms is what you get from requiring 320 ms of voice (against coughs and echo) plus the trip through LiveKit. `BARGE_IN_MS` is the knob.
+
+Not checked: barge-in with real laptop speakers and browser echo cancellation. A scripted client has no echo.
+
+**Independent review of barge-in:** no serious bug found in the interrupt, carry or heard logic. Fixed with tests:
+1. **Flaky test.** The suite failed about half the time: the fake measured "queued" after the next turn had already queued audio. The fake bot now snapshots its state when `interrupted` is sent.
+2. **A barge-in VAD exception counted as the user talking.** That would cut every reply and replace history with "…". Now it's logged, and the reply plays to the end without barge-in.
+3. **Six behaviours had no guarding test** (shown by breaking the code on purpose): both clears, the stop check before `play()`, segment completeness, not recording the greeting, and carry trimming. They have tests now, and `scripts/mutation_check.py` breaks each one and requires a test to fail. **8/8 caught.**
+   - A real race came out of this: barge-in during the slow "speaking" send let the player queue one chunk after the first clear. The second clear removed it, but LiveKit could already have sent a few ms. `stop` is now checked right before `play()`.
+4. **Reply finished at the same moment as barge-in fired:** the user's first words are now carried, not dropped.
+5. **Soft speech that takes over 1 s to reach 300 ms voiced:** the carry now keeps everything since the voice began (capped at 5 s), so its first words aren't lost.
+6. **A player exception during the interrupt** is logged instead of "Task exception was never retrieved".
+
+**Live after the fixes:** 2 more PASSes. Bot audio stopped 558 ms and 801 ms after the user started talking. Across all runs: **529–801 ms**.

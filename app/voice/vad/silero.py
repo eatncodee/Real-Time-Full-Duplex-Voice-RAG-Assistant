@@ -66,6 +66,9 @@ class SileroVad:
         self._chunks_seen = 0
         self._silence_started: int | None = None  # chunk index
         self.speaking = False
+        # Milliseconds of speech-level chunks since the last silent one (in-between chunks neither add nor reset).
+        # Barge-in waits for this, not START: a cough is one START, but not 300 ms of voice.
+        self.voiced_ms = 0
 
     def process(self, pcm: bytes) -> list[VadEvent]:
         """Feeds audio of any length. Returns the starts and ends it completes."""
@@ -77,6 +80,10 @@ class SileroVad:
             probability = self._probability(chunk)
             self._chunks_seen += 1
             end_ms = self._chunks_seen * CHUNK_MS
+            if probability >= self.threshold:
+                self.voiced_ms += CHUNK_MS
+            elif probability < self.silence_threshold:
+                self.voiced_ms = 0
             if probability >= self.threshold:
                 self._silence_started = None
                 if not self.speaking:

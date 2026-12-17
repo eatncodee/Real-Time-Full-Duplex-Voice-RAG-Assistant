@@ -1,11 +1,13 @@
-"""One conversation in a room, half-duplex for now: greet → listen → transcribe → reply → listen …
+"""One conversation in a room: greet → listen → transcribe → reply → listen …, and the user can talk over a reply.
 
 Port of the turn loop in Trovex's driver/roomDriver.ts, minus the course logic:
 - The mic goes through Silero VAD the whole time we listen. Audio is sent to STT only from speech start, plus
   PREROLL_MS before it so the first syllable isn't cut, which keeps Sarvam from transcribing silence.
 - The next turn's STT socket is opened while the current turn is still being answered, so connecting (and any
   slow DNS lookup) is never on the path from end of speech to transcript.
-- While the bot speaks, mic audio is dropped (half-duplex). Phase 5 replaces that with barge-in.
+- Barge-in: while the bot speaks, the mic goes to a stricter VAD. BARGE_IN_MS of voiced speech stops the reply
+  (playout cleared, TTS and LLM cancelled), and the last CARRY_MS of mic audio becomes the start of the next turn,
+  so the words that interrupted are transcribed too. `on_heard` gets only the sentences that fully played.
 
 The reply comes from `respond`: text deltas, plus Searching when the model searches the documents (a filler
 line is spoken then if nothing has been said yet). The route plugs in Brain.respond; tests use repeat_back.
@@ -25,6 +27,7 @@ from app.voice.stt.base import SAMPLE_RATE as MIC_SAMPLE_RATE
 from app.voice.stt.base import SpeechRecognizer, SttError
 from app.voice.text.sentences import SentenceChunker
 from app.voice.text.tts_clean import clean_text_for_tts
+from app.voice.tts.base import SAMPLE_RATE as BOT_SAMPLE_RATE
 from app.voice.tts.base import Reply, SpeechSynthesizer, TtsError
 from app.voice.vad.silero import SileroVad, VadEventType
 
@@ -32,6 +35,15 @@ log = logging.getLogger(__name__)
 
 GREETING = "Hi! Ask me anything, including about your documents."
 PREROLL_MS = 300
+# Barge-in: voiced speech needed to interrupt, at a stricter VAD threshold, so coughs, clicks and leftover echo
+# don't. The carry must cover PREROLL_MS before the speech plus the BARGE_IN_MS of it, with room to spare.
+BARGE_IN_MS = 300
+BARGE_IN_THRESHOLD = 0.7
+CARRY_MS = 1000
+# While the user's voice is building up to BARGE_IN_MS (soft speech can take over a second), keep everything
+# since it began, up to this cap (steady noise in the VAD's in-between band must not grow it forever).
+MAX_CARRY_MS = 5000
+BOT_BYTES_PER_MS = BOT_SAMPLE_RATE * 2 // 1000
 
 Responder = Callable[[str], AsyncIterator[str | Searching]]
 
@@ -47,6 +59,11 @@ class Transport(Protocol):
     async def play(self, pcm: bytes) -> None: ...
 
     async def wait_for_playout(self) -> None: ...
+
+    def clear_playout(self) -> None: ...
+
+    @property
+    def queued_ms(self) -> float: ...
 
 
 async def repeat_back(text: str) -> AsyncIterator[str]:
@@ -64,12 +81,17 @@ class VoiceSession:
         *,
         vad: SileroVad | None = None,
         greeting: str = GREETING,
+        on_heard: Callable[[str], None] | None = None,
+        barge_in: bool = True,
     ):
         self._bot = bot
         self._synthesizer = synthesizer
         self._new_recognizer = new_recognizer
         self._respond = respond
         self._vad = vad or SileroVad()
+        self._barge_vad = SileroVad(threshold=BARGE_IN_THRESHOLD)
+        self._on_heard = on_heard
+        self._barge_in = barge_in
         self._greeting = greeting
         self._mic: asyncio.Queue[bytes] = asyncio.Queue()
         self._next_recognizer: asyncio.Task[SpeechRecognizer] | None = None
@@ -81,20 +103,27 @@ class VoiceSession:
     async def run(self) -> None:
         try:
             self._prepare_recognizer()
-            await self._speak(_once(self._greeting))
+            carry = await self._speak(_once(self._greeting))
             while True:
-                text = await self._listen()
+                text = await self._listen(carry)
+                carry = None
                 if not text:
                     continue
-                await self._speak(self._respond(text))
+                carry = await self._speak(self._respond(text), record_heard=True)
         finally:
             self._bot.on_audio = None
             await self._discard_recognizers()
 
-    async def _listen(self) -> str:
+    async def _listen(self, carry: list[bytes] | None = None) -> str:
+        """Waits for the next utterance. `carry` is the audio that interrupted the bot, so it is heard first,
+        followed by what arrived since; without it, audio left over from the bot's turn is dropped."""
         self._vad.reset()
+        since = []
         while not self._mic.empty():
-            self._mic.get_nowait()
+            since.append(self._mic.get_nowait())
+        if carry is not None:
+            for frame in [*carry, *since]:
+                self._mic.put_nowait(frame)
         preroll: deque[bytes] = deque()
         preroll_bytes = MIC_SAMPLE_RATE * 2 * PREROLL_MS // 1000
         utterance: list[bytes] = []
@@ -173,34 +202,120 @@ class VoiceSession:
             for frame in utterance:
                 await self._recognizer.write(frame)
 
-    async def _speak(self, deltas: AsyncIterator[str]) -> None:
-        reply = None
-        feeder = None
-        first_audio = True
-        finished = False
+    async def _speak(self, deltas: AsyncIterator[str | Searching], *, record_heard: bool = False) -> list[bytes] | None:
+        """Speaks a reply. Returns the audio that interrupted it on barge-in, else None."""
+        reply = feeder = player = watcher = None
+        stop = asyncio.Event()
+        playback = _Playback()
+        carry: deque[bytes] = deque()
+        interrupted = False
         try:
             reply = self._synthesizer.new_reply()
-            feeder = asyncio.create_task(self._feed(reply, deltas))
-            async for chunk in reply.chunks():
-                if first_audio:
-                    first_audio = False
-                    await self._bot.send("state", {"state": "speaking"})
-                    await self._metric("speech_end_to_first_audio_ms")
-                await self._bot.play(chunk.pcm)
-            await feeder
-            finished = True
-            await self._bot.wait_for_playout()
+            feeder = asyncio.create_task(self._feed(reply, deltas, playback))
+            player = asyncio.create_task(self._play(reply, feeder, stop, playback))
+            if self._barge_in:
+                watcher = asyncio.create_task(self._watch_for_barge_in(carry))
+            await asyncio.wait({t for t in (player, watcher) if t}, return_when=asyncio.FIRST_COMPLETED)
+            if watcher and watcher.done() and watcher.exception():
+                # A broken VAD must not read as the user talking (it would cut every reply). Finish this one
+                # without barge-in.
+                log.error("Barge-in watcher failed in %s; finishing the reply without it", self._bot.room_name, exc_info=watcher.exception())
+                await player
+            elif watcher and watcher.done():
+                interrupted = True
+                if not player.done():
+                    await self._interrupt(reply, feeder, player, stop, playback, record_heard)
+                    return list(carry)
+                # The reply ended just as the user started talking: nothing to stop, but keep their words.
+                player.result()
+                playback.finished = True
+                return list(carry)
+            player.result()
+            playback.finished = True
         except Exception:  # noqa: BLE001 - TTS or the responder failing ends one reply, not the conversation
-            # Phase 6 adds a spoken apology; for now the turn is dropped and we listen again.
             log.exception("Reply failed in %s; listening again", self._bot.room_name)
         finally:
-            if feeder:
-                feeder.cancel()
-                await asyncio.gather(feeder, return_exceptions=True)
-            if reply and not finished:
+            if not interrupted:
+                self._bot.on_audio = None
+            for task in (watcher, feeder):
+                if task:
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+            if player and not player.done():
+                stop.set()
+                self._bot.clear_playout()
+                player.cancel()
+                await asyncio.gather(player, return_exceptions=True)
+            if reply and not playback.finished:
                 await reply.cancel()
+        return None
 
-    async def _feed(self, reply: Reply, deltas: AsyncIterator[str | Searching]) -> None:
+    async def _play(self, reply: Reply, feeder: asyncio.Task, stop: asyncio.Event, playback: "_Playback") -> None:
+        first_audio = True
+        async for chunk in reply.chunks():
+            if stop.is_set():
+                return
+            if first_audio:
+                first_audio = False
+                await self._bot.send("state", {"state": "speaking"})
+                await self._metric("speech_end_to_first_audio_ms")
+            # Checked again: barge-in can fire during the sends above, and a chunk queued after the clear plays.
+            if stop.is_set():
+                return
+            await self._bot.play(chunk.pcm)
+            playback.played(chunk.segment, len(chunk.pcm))
+        if stop.is_set():
+            return
+        await feeder
+        playback.complete = True
+        await self._bot.wait_for_playout()
+
+    async def _watch_for_barge_in(self, carry: deque[bytes]) -> None:
+        """Returns once the user has spoken BARGE_IN_MS over the bot; `carry` holds the last CARRY_MS of mic."""
+        self._barge_vad.reset()
+        while not self._mic.empty():
+            self._mic.get_nowait()
+        self._bot.on_audio = self._on_mic
+        while True:
+            pcm = await self._mic.get()
+            carry.append(pcm)
+            self._barge_vad.process(pcm)
+            if self._barge_vad.voiced_ms >= BARGE_IN_MS:
+                return
+            limit_ms = CARRY_MS if self._barge_vad.voiced_ms == 0 else MAX_CARRY_MS
+            _trim_to(carry, MIC_SAMPLE_RATE * 2 * limit_ms // 1000)
+
+    async def _interrupt(
+        self, reply: Reply, feeder: asyncio.Task, player: asyncio.Task, stop: asyncio.Event, playback: "_Playback", record_heard: bool
+    ) -> None:
+        started = time.perf_counter()
+        # Where playout is must be read before clearing: clearing resets the queue's duration to zero.
+        position = playback.bytes - self._bot.queued_ms * BOT_BYTES_PER_MS
+        stop.set()
+        self._bot.clear_playout()
+        # Not cancelling the player: cancelling inside capture_frame can break the audio source. Clearing frees a
+        # blocked capture or playout wait, cancelling the reply ends chunks(), and stop makes it return.
+        await reply.cancel()
+        feeder.cancel()
+        await asyncio.gather(feeder, return_exceptions=True)
+        done, _ = await asyncio.wait({player}, timeout=1.0)
+        if not done:
+            log.warning("Playback didn't stop within 1 s after barge-in in %s; cancelling it", self._bot.room_name)
+            player.cancel()
+            await asyncio.gather(player, return_exceptions=True)
+        elif not player.cancelled() and player.exception():
+            log.warning("Playback failed while stopping for barge-in in %s", self._bot.room_name, exc_info=player.exception())
+        self._bot.clear_playout()
+        heard = playback.heard(position)
+        if record_heard and self._on_heard:
+            self._on_heard(heard)
+        log.info(
+            "barge-in in %s: playback stopped %.0f ms after %d ms of user speech; heard %r",
+            self._bot.room_name, (time.perf_counter() - started) * 1000, self._barge_vad.voiced_ms, heard,
+        )
+        await self._bot.send("interrupted", {"heard": heard})
+
+    async def _feed(self, reply: Reply, deltas: AsyncIterator[str | Searching], playback: "_Playback") -> None:
         chunker = SentenceChunker()
         pushed = 0
         first_text = True
@@ -211,17 +326,17 @@ class VoiceSession:
                     # Say what is already written, or a filler if nothing is, while the search and the second
                     # LLM call run (~2-3 s of silence otherwise). The answer continues in the same reply.
                     for sentence in chunker.flush():
-                        pushed += await self._push(reply, sentence)
+                        pushed += await self._push(reply, playback, sentence)
                     if not pushed:
-                        pushed += await self._push(reply, random.choice(FILLERS))
+                        pushed += await self._push(reply, playback, random.choice(FILLERS))
                     continue
                 if first_text and delta.strip() and not isinstance(delta, Fallback):
                     first_text = False
                     await self._metric("speech_end_to_first_text_ms")
                 for sentence in chunker.push(delta):
-                    pushed += await self._push(reply, sentence)
+                    pushed += await self._push(reply, playback, sentence)
             for sentence in chunker.flush():
-                pushed += await self._push(reply, sentence)
+                pushed += await self._push(reply, playback, sentence)
             if pushed:
                 await reply.end()
             else:
@@ -235,11 +350,12 @@ class VoiceSession:
             if aclose:
                 await aclose()
 
-    async def _push(self, reply: Reply, sentence: str) -> bool:
+    async def _push(self, reply: Reply, playback: "_Playback", sentence: str) -> bool:
         spoken = clean_text_for_tts(sentence)
         if not spoken:
             return False
-        await reply.push(spoken)
+        segment = await reply.push(spoken)
+        playback.texts[segment] = spoken
         await self._bot.send("bot-transcription", {"text": spoken})
         return True
 
@@ -283,6 +399,39 @@ class VoiceSession:
             results = await asyncio.gather(task, return_exceptions=True)
             if not isinstance(results[0], BaseException):
                 await results[0].close()
+
+
+def _trim_to(frames: deque[bytes], max_bytes: int) -> None:
+    """Drops the oldest frames while the rest still hold at least max_bytes."""
+    while len(frames) > 1 and sum(map(len, frames)) - len(frames[0]) >= max_bytes:
+        frames.popleft()
+
+
+class _Playback:
+    """Which sentence's audio has been queued how far, to tell what the user heard when they interrupt."""
+
+    def __init__(self):
+        self.texts: dict[int, str] = {}  # segment -> spoken sentence
+        self.bytes = 0  # audio queued so far
+        self._segment_end: dict[int, int] = {}  # segment -> self.bytes after its last chunk so far
+        self.complete = False  # every segment's audio has arrived
+        self.finished = False  # played to the end
+
+    def played(self, segment: int, size: int) -> None:
+        self.bytes += size
+        self._segment_end[segment] = self.bytes
+
+    def heard(self, position: float) -> str:
+        """The sentences fully played by `position` (bytes), then "…" if the reply was cut."""
+        heard = []
+        for segment in sorted(self.texts):
+            end = self._segment_end.get(segment)
+            # A segment's audio is known to be whole only once a later one started, or the reply ended.
+            whole = self.complete or any(s > segment for s in self._segment_end)
+            if end is None or not whole or end > position:
+                break
+            heard.append(self.texts[segment])
+        return " ".join(heard) + "…"
 
 
 async def _once(text: str) -> AsyncIterator[str]:

@@ -97,3 +97,18 @@ def test_silence_is_timed_from_its_first_chunk_even_through_in_between_chunks():
 def test_speech_during_the_silence_window_cancels_it():
     events = scripted(SileroVad(silence_ms=704), [SPEECH_P] * 5 + [SILENT_P] * 10 + [SPEECH_P] + [SILENT_P] * 22)
     assert events == [(VadEventType.START, 0), (VadEventType.END, (5 + 10 + 1 + 22) * 32)]
+
+
+def voiced_after(vad: SileroVad, probabilities):
+    scripted(vad, probabilities)
+    return vad.voiced_ms
+
+
+def test_voiced_time_counts_speech_chunks_and_resets_on_silence():
+    assert voiced_after(SileroVad(), [SPEECH_P] * 10) == 320
+    assert voiced_after(SileroVad(), [SPEECH_P] * 5 + [BAND_P] * 3 + [SPEECH_P] * 5) == 320
+    assert voiced_after(SileroVad(), [SPEECH_P] * 9 + [SILENT_P] + [SPEECH_P] * 2) == 64
+    vad = SileroVad()
+    voiced_after(vad, [SPEECH_P] * 10)
+    vad.reset()
+    assert vad.voiced_ms == 0

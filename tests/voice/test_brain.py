@@ -193,3 +193,29 @@ async def test_max_turns_one_keeps_only_the_current_turn(monkeypatch):
     assert brain.history == [{"role": "user", "content": "question 2"}, {"role": "assistant", "content": "answer 2"}]
     with pytest.raises(ValueError):
         Brain(max_turns=0)
+
+
+async def test_after_barge_in_history_keeps_only_what_was_heard(monkeypatch):
+    FakeLLM(monkeypatch, [chunk("First sentence. "), chunk("Second sentence. "), chunk("Third.")])
+    brain = Brain()
+    await collect(brain, "tell me")
+
+    brain.heard("First sentence.…")
+
+    assert brain.history == [{"role": "user", "content": "tell me"}, {"role": "assistant", "content": "First sentence.…"}]
+
+
+async def test_barge_in_during_the_search_still_ends_history_on_an_assistant_message(monkeypatch):
+    FakeLLM(monkeypatch, [chunk(tool_calls=[tool_call("q")])])
+    monkeypatch.setattr(streaming, "search_documents", lambda q: "doc")
+    brain = Brain()
+    stream = brain.respond("how many?")
+    assert await anext(stream) == Searching(["q"])
+    await stream.aclose()  # the session closes the reply while the search runs
+
+    brain.heard("Sure, let me check that for you.…")
+
+    assert [m["role"] for m in brain.history] == ["user", "assistant"]
+    assert brain.history[-1] == {"role": "assistant", "content": "Sure, let me check that for you.…"}
+
+

@@ -1,0 +1,67 @@
+#!/usr/bin/env python3
+"""Breaks the barge-in code on purpose, one way at a time, and checks the session tests catch each break.
+
+Each mutation removes a behaviour the tests are meant to guard (from the Phase 5 review, docs/progress.md).
+A MISSED line means a test went soft. The file is always restored.
+
+Run:  uv run python scripts/mutation_check.py      (exit code 1 if any mutation is missed)
+"""
+
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+SESSION = ROOT / "app/voice/session.py"
+
+MUTATIONS = {
+    "no first clear": (
+        "        stop.set()\n        self._bot.clear_playout()\n        # Not cancelling",
+        "        stop.set()\n        # Not cancelling",
+    ),
+    "no second clear": ("        self._bot.clear_playout()\n        heard = playback.heard(position)", "        heard = playback.heard(position)"),
+    "no stop check before play": (
+        "            # Checked again: barge-in can fire during the sends above, and a chunk queued after the clear plays.\n"
+        "            if stop.is_set():\n                return\n",
+        "",
+    ),
+    "segments always whole": ("whole = self.complete or any(s > segment for s in self._segment_end)", "whole = True"),
+    "greeting recorded": (
+        "carry = await self._speak(_once(self._greeting))",
+        "carry = await self._speak(_once(self._greeting), record_heard=True)",
+    ),
+    "no carry trimming": ("            _trim_to(carry, MIC_SAMPLE_RATE * 2 * limit_ms // 1000)", "            pass"),
+    "fixed 1 s carry": ("limit_ms = CARRY_MS if self._barge_vad.voiced_ms == 0 else MAX_CARRY_MS", "limit_ms = CARRY_MS"),
+    "watcher error = barge-in": ("if watcher and watcher.done() and watcher.exception():", "if False:"),
+}
+
+
+def main() -> None:
+    original = SESSION.read_text()
+    backup = Path(tempfile.mkdtemp()) / "session.py"
+    shutil.copy(SESSION, backup)
+    missed = []
+    try:
+        for name, (before, after) in MUTATIONS.items():
+            if original.count(before) != 1:
+                print(f"STALE   {name}: the code it mutates changed; update this script")
+                missed.append(name)
+                continue
+            SESSION.write_text(original.replace(before, after))
+            result = subprocess.run(
+                [sys.executable, "-m", "pytest", "-q", "-x", "tests/voice/test_session.py"],
+                cwd=ROOT, capture_output=True, text=True, timeout=600,
+            )
+            caught = result.returncode != 0
+            print(f"{'CAUGHT' if caught else 'MISSED'}  {name}")
+            if not caught:
+                missed.append(name)
+    finally:
+        shutil.copy(backup, SESSION)
+    sys.exit(1 if missed else 0)
+
+
+if __name__ == "__main__":
+    main()
