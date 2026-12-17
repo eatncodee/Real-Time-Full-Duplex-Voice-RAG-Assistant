@@ -72,10 +72,13 @@ async def close_all_sessions() -> None:
 
 async def _run(bot: LiveKitBot, synthesizer: CartesiaStreamingSynthesizer) -> None:
     try:
-        try:
-            await asyncio.wait_for(bot.user_joined.wait(), timeout=USER_JOIN_TIMEOUT_S)
-        except TimeoutError:
-            log.info("Nobody joined %s within %ss", bot.room_name, USER_JOIN_TIMEOUT_S)
+        joined = asyncio.create_task(bot.user_joined.wait())
+        left_early = asyncio.create_task(bot.user_left.wait())
+        await asyncio.wait({joined, left_early}, timeout=USER_JOIN_TIMEOUT_S, return_when=asyncio.FIRST_COMPLETED)
+        joined.cancel()
+        left_early.cancel()
+        if not bot.user_joined.is_set() or bot.user_left.is_set():
+            log.info("No user mic in %s (left early or none within %ss)", bot.room_name, USER_JOIN_TIMEOUT_S)
             return
         session = asyncio.create_task(run_echo_session(bot, synthesizer))
         left = asyncio.create_task(bot.user_left.wait())

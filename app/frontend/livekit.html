@@ -85,8 +85,11 @@
       log(`joined ${roomName}`);
       stopBtn.disabled = false;
     } catch (err) {
-      log(`error: ${err.message}`);
+      const micBlocked = err.name === "NotAllowedError" || /permission/i.test(err.message);
+      log(micBlocked ? "error: microphone access was blocked. Allow it for this site and press Start again." : `error: ${err.message}`);
       setState("error");
+      // Leave the room too, or the bot keeps waiting in it for a user who never speaks.
+      await room?.disconnect();
       reset();
     }
   }

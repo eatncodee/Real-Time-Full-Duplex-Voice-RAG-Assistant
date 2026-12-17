@@ -75,3 +75,28 @@ def test_failed_start_leaves_no_bot_behind(client, monkeypatch):
     assert response.status_code == 502
     assert sorted(closed) == ["bot", "synth"]
     assert livekit_voice._sessions == {}
+
+
+async def test_bot_leaves_at_once_when_the_user_leaves_before_their_mic_arrives(monkeypatch):
+    # Browser test finding: a user who left before publishing a mic kept the bot in the room for 30 s.
+    import asyncio
+    import time
+
+    class Bot:
+        room_name = "voice-test"
+        user_joined = asyncio.Event()
+        user_left = asyncio.Event()
+        closed = False
+
+        async def aclose(self):
+            Bot.closed = True
+
+    class Synth:
+        async def close(self):
+            pass
+
+    Bot.user_left.set()
+    started = time.perf_counter()
+    await livekit_voice._run(Bot(), Synth())
+    assert time.perf_counter() - started < 1
+    assert Bot.closed

@@ -3,7 +3,12 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.routes import documents, chat,voice
 from app.routes import livekit_voice
 import asyncio
+import logging
 from app.services.rag import search_documents
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+# libwebrtc logs every ICE candidate it skips as a warning; its real failures still come through as errors.
+logging.getLogger("livekit").setLevel(logging.ERROR)
 
 
 app = FastAPI(

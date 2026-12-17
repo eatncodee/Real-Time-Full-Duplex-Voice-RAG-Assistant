@@ -87,7 +87,7 @@ close()
 
 End-to-end baseline (old route, document question): **5.3 s** from end of speech to first audio. See [progress.md](progress.md).
 
-## LiveKit transport (built, not yet run against a real room)
+## LiveKit transport (built and checked against LiveKit Cloud)
 
 ```
 browser (livekit.html)                         FastAPI process
@@ -103,9 +103,11 @@ text topics ◄── bot.send(topic, json)         client topics ──► bot.
 - `app/voice/livekit_bot.py` (`LiveKitBot`): the media layer only. `connect()` joins as `assistant-bot` and publishes a 24 kHz track. Only the expected user's mic is read; other participants and their messages are ignored. `play()` queues audio, `clear_playout()` drops queued audio (barge-in), `wait_for_playout()` waits until it has played. `user_joined` / `user_left` are events.
 - `app/routes/livekit_voice.py`:
   - `POST /voice/session`: 503 if LiveKit isn't configured, 429 above `MAX_SESSIONS` (5), 502 if the bot or Cartesia can't connect, in which case both are closed again.
-  - A session ends when the user leaves or doesn't join within 30 s; then the bot leaves and the sockets close. App shutdown closes all sessions.
+  - A session ends when the user leaves, including before their mic arrives, or when no mic arrives within 30 s. Then the bot leaves and the sockets close. App shutdown closes all sessions.
   - `GET /voice/livekit` serves the page.
-- `app/frontend/livekit.html`: Start/Stop, a state pill and a log of every server message. It loads `livekit-client@2.9.1` from jsDelivr.
+- `app/frontend/livekit.html`: Start/Stop, a state pill and a log of every server message. It loads `livekit-client@2.9.1` from jsDelivr. If starting fails (for example, the mic is blocked), it says so and leaves the room.
+- Logging: `app.*` loggers at INFO ("Bot joined room …", "Bot left room …"). The `livekit` logger is at ERROR because libwebrtc logs every ICE candidate it skips as a warning. A few "codec collision" errors from libwebrtc still show up at session start; audio works despite them.
+- `latency_tests/livekit_echo_check.py` is the end-to-end check for this layer. A scripted user joins through the API, waits for the greeting, plays a WAV as its mic, and records the bot. It passes when the greeting is longer than 1 s and the echo's envelope correlation peak stands out from every other alignment with similar loudness.
 - Phase 2 runs `app/voice/echo_session.py`: the bot speaks a greeting through Cartesia, then plays your mic back 1 s late. It proves both audio directions; Phase 3 replaces it.
 
 ## VAD, session, barge-in *(planned)*

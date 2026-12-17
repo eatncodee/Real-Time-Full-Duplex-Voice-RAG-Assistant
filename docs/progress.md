@@ -175,3 +175,29 @@ Checked:
 - `uv run pytest` → 56 passed.
 
 Not checked yet: an actual room. `.env` has no `LIVEKIT_URL` / `LIVEKIT_API_KEY` / `LIVEKIT_API_SECRET`. Once they're added, the check is: open `http://localhost:8000/voice/livekit`, press Start, hear the greeting, then hear your own voice about 1 s later. Stop or close the tab, and the server log should show "Bot left room".
+
+## 2026-12-17 — Phase 2: live check against LiveKit Cloud
+
+Keys are in `.env` (checked by name only: a `wss://…livekit.cloud` URL, an `API…` key, a 44-character secret).
+
+**Scripted end-to-end check:** `latency_tests/livekit_echo_check.py` (server on :8000). A fake user joins the real room, waits for the greeting, sends `golden_test_short.wav` as its mic, and records what the bot sends.
+
+| Run | Session start | Greeting audio after join | Echo back after speaking | Echo match |
+|---|---|---|---|---|
+| 1 | 25.6 s (slow DNS) | 676 ms | 1360 ms | r=0.57, but the only peak: median −0.07, best elsewhere 0.35, loudness 2945 vs 3080 |
+| 2 | 5.2 s (slow DNS) | 435 ms | 1280 ms | r=0.97 vs 0.32 elsewhere, loudness ratio 0.98 → PASS |
+| 3 | 0.5 s | 750 ms | 1280 ms | r=0.99 vs 0.32 elsewhere, loudness ratio 0.98 → PASS |
+
+The echo comes back about 280 ms later than the 1 s delay we add. That is two trips through LiveKit Cloud (user → SFU → bot → SFU → user) plus jitter buffers, so one way is roughly 140 ms. Run 1's pass threshold (a fixed r ≥ 0.6) was my own arbitrary choice. It was replaced, before rerunning, with "the peak stands out and keeps the loudness", which is what actually identifies an echo.
+
+**Slow DNS on this machine (not our code):** session start took 25.6 s once and 5.2 s once. Timing every step of the Cartesia WebSocket connect showed TCP+TLS at ~45 ms and Cartesia's upgrade reply at ~90 ms, but `getaddrinfo` took **15 s**, and once 868 ms. `getent ahosts` with the cache flushed took 15043 ms and then 5033 ms before dropping to ~15 ms. DNS goes to the router at `192.168.29.1`, through systemd-resolved. Delays of 5, 10 and 15 s match the resolver's retry timeout, so the router is dropping some queries. This will hit any uncached lookup: session start, and later the per-turn STT socket. Options, all outside this repo: point systemd-resolved at a public resolver (1.1.1.1 / 8.8.8.8), or fix the router. A server with normal DNS won't see it. Phase 3 will still open the next STT socket during the current turn, so a lookup is never on the critical path.
+
+**Browser pane test** (`/voice/livekit`): the pane blocks microphone access, so a full spoken test there isn't possible; it needs a real browser. It still found two bugs, both fixed:
+1. When the mic was blocked, the page showed "Permission denied" but **stayed in the room**. It now explains the mic is blocked and leaves the room.
+2. If the user left before their mic track arrived, the bot **waited out the full 30 s join timeout** in the room. It now leaves at once: 2.8 s after the page reported "disconnected". Test: `test_bot_leaves_at_once_when_the_user_leaves_before_their_mic_arrives`, which fails on the old code.
+
+Also: Python logging wasn't configured, so the app's `log.info` lines never appeared. `app/main.py` now sets INFO, and libwebrtc's per-candidate warnings are hidden.
+
+`uv run pytest` → 57 passed.
+
+Not checked: you hearing the greeting and your own echo through your own browser and mic. Open `http://localhost:8000/voice/livekit` in Chrome with the server running.
