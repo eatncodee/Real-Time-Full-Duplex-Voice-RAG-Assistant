@@ -50,7 +50,9 @@ class Brain:
         finished = False
         try:
             try:
-                answer = stream_answer(self.history, system=VOICE_SYSTEM, reasoning_effort=self.reasoning_effort)
+                answer = stream_answer(
+                    self.history, system=VOICE_SYSTEM, reasoning_effort=self.reasoning_effort, head_start=text
+                )
                 # aclosing: when the reply is dropped (barge-in) the LLM request must stop now, not at GC.
                 async with aclosing(answer):
                     async for event in answer:

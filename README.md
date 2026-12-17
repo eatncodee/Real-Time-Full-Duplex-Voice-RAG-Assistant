@@ -118,11 +118,11 @@ async for audio_chunk in text_to_speech(response):
 │   │   └── Video.mp4         # Raw demo recording
 │   ├── frontend/
 │   │   ├── chat.html         # Standard chat interface
-│   │   └── voice.html        # Voice-enabled Web Audio interface
+│   │   └── livekit.html      # Voice page (LiveKit), served at /voice/livekit
 │   ├── routes/
 │   │   ├── chat.py           # REST endpoints
 │   │   ├── documents.py      # PDF upload & ingestion logic
-│   │   └── voice.py          # WebSocket & VAD pipeline
+│   │   └── livekit_voice.py  # POST /voice/session: starts the bot in a LiveKit room
 │   └── services/
 │       ├── rag.py            # GPT-4o-mini + Tool calling logic
 │       ├── streaming.py      # Async stream handlers

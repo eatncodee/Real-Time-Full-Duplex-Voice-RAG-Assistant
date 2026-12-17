@@ -1,6 +1,6 @@
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from app.routes import documents, chat,voice
+from app.routes import documents, chat
 from app.routes import livekit_voice
 import asyncio
 import logging
@@ -28,7 +28,6 @@ app.add_middleware(
 
 app.include_router(documents.router)
 app.include_router(chat.router)
-app.include_router(voice.router)
 app.include_router(livekit_voice.router)
 
 @app.on_event("startup")

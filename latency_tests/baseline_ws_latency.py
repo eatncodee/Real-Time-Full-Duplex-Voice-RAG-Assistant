@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""End-to-end latency of the current WebSocket voice route (/ws/voice/{userId}).
+"""End-to-end latency of the old WebSocket voice route (/ws/voice/{userId}), the "before" numbers in docs/progress.md.
+
+The route was removed in Phase 7; run this on a checkout from before that (e.g. commit 4a79b12).
 
 Plays a WAV into the route the way voice.html does (4096-sample Int16 blocks at
 real-time pace), keeps sending silence so the server's VAD can end the turn, and

@@ -147,7 +147,7 @@ transcript ─► Brain.respond ─► stream_answer(history) ── call 1 (too
                                                       └─► searches (to_thread, concurrent) ─► call 2 ─► text deltas ──┘
 ```
 
-- `app/services/streaming.py` `stream_answer`: the one Gemini code path. The old WebSocket route's `stream_rag_response` is now a thin wrapper around it, with the same messages, history and return value.
+- `app/services/streaming.py` `stream_answer`: the one Gemini code path. (The old WebSocket route's wrapper, `stream_rag_response`, was removed with that route in Phase 7.)
   - A call that streams neither text nor a tool call is asked once more. Live, about 1 in 8 follow-up answers after a search came back as a bare `stop`.
 - `app/voice/brain.py` `Brain`: one per session. It replaces the old route's global `user_histories`.
   - It uses a speak-aloud system prompt: plain sentences, no markdown, 1–3 sentences.
@@ -212,6 +212,23 @@ Every external call has a time limit, and no failure ends in silence.
   - `scripts/mutation_check.py`: breaks each guarded barge-in and failure behaviour and requires a test to fail.
 - Not done: Phase 6 plan item 5, persisting history in Mongo so it survives restarts. History lives only as long as the session; that's a product decision.
 
+## Captions, head-start search, one voice path (Phase 7)
+
+**Live captions.** Each segment Sarvam finishes while the user talks goes to the page on topic `user-caption` `{text}`, with the segments so far joined. The final `user-transcription` replaces it.
+- Every caption send is awaited before `user-transcription` goes out, so a late caption can't cover the final text.
+- Sarvam connects with `high_vad_sensitivity=true`. Without it, Sarvam ends a segment only on a long pause, so a question spoken in one breath got its single caption *after* the user stopped.
+- With it, on the 11.5 s test question: 5 captions while speaking (the first 8.7 s before the end), and the final transcript ready **35–40 ms** after our VAD ends the turn (it was 250–290 ms), because almost everything is already transcribed.
+
+**Head-start search.** `stream_answer(head_start=user_words)` searches the user's own words while Gemini's first call runs.
+- If Gemini then calls the tool with a query whose content words are ≥60% in the user's words (`close_enough`), that result is used. The answer then waits **0 ms** for the search, against a median of 686 ms (464–899) without it.
+- Other queries are searched as written. A follow-up like "what about his projects?" becomes "Rudraksh projects": the name was never said, so it isn't reused.
+- A miss costs nothing extra.
+- Live A/B (`latency_tests/head_start_latency.py`, 8 English document questions per side): reused 5/8. The misses were Gemini padding the query with synonyms ("…education university degree").
+- Hindi questions never reuse it: Gemini's queries are in English.
+- Cost: one embedding call per turn, including turns that don't search.
+
+**One voice path.** The old `/ws/voice/{userId}` route, `voice.html`, the RMS `VAD.py`, the batch `STT.py` and the `stream_rag_response` wrapper are gone. The voice page is `/voice/livekit`. The wrapper's tool-call tests now call `stream_answer` directly. `latency_tests/baseline_ws_latency.py` (the "before" numbers) only runs on a checkout from before Phase 7.
+
 ## Running the checks
 
 ```
@@ -224,6 +241,7 @@ uv run python latency_tests/livekit_barge_in_check.py [question.wav] [interrupti
 uv run python latency_tests/livekit_cleanup_check.py [N]                                    # server running
 uv run python latency_tests/livekit_tts_drop_check.py                                       # runs its own session
 uv run python scripts/mutation_check.py                                                     # every line must be CAUGHT
+uv run python latency_tests/head_start_latency.py [runs]                                    # Gemini only, no audio
 uv run uvicorn app.main:app --port 8000 && uv run python latency_tests/baseline_ws_latency.py [wav] [runs]
 ```
 The latency scripts call the real Sarvam/Cartesia/Gemini APIs with the keys in `.env`.

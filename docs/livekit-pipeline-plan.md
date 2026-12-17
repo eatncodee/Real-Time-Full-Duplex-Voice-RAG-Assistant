@@ -121,7 +121,7 @@ app/voice/
   text/tts_clean.py     # your existing clean_text_for_tts, moved
   brain.py              # wraps streaming.py: async generator of text deltas; RAG tool call
   metrics.py            # per-turn timings
-app/routes/voice.py     # POST /voice/session (token + start bot); old WS route kept until Phase 7
+app/routes/voice.py     # POST /voice/session (token + start bot); old WS route kept until Phase 7 (built as livekit_voice.py; old route removed in Phase 7)
 app/frontend/voice.html # livekit-client from CDN instead of ScriptProcessor + raw WS
 ```
 

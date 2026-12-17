@@ -405,3 +405,40 @@ Left as is (from the review, minor):
 Not done: persisting history in Mongo (plan item 5, optional). History lives only as long as the session.
 
 `uv run pytest` → 141 passed (3 runs).
+
+## 2026-12-18 — Phase 7: captions, head-start search, the old route removed
+
+**Captions.** The session sends `user-caption` for each segment Sarvam finishes; the page shows it until the final transcript.
+- First live run: one caption only, 1.2 s *after* the user stopped. Sarvam ends a segment only at a pause its own VAD finds, and the test question has none long enough.
+- Probe on `golden_test.wav` (11.5 s), with and without `high_vad_sensitivity=true`:
+  - **Off:** 1 caption at 12.2 s.
+  - **On:** captions at 2.2, 3.4, 4.8, 6.3, 7.5 and 11.6 s, words appearing as spoken.
+  - The final transcript kept the English words in Latin script ("What is Rudraksha? a good problem solver …") instead of transliterating them into Devanagari. I judged it no worse; one sample.
+- Turned on. Live over LiveKit, 2 turns:
+  - 5 captions while speaking, the first 8.7 s before the end.
+  - The final transcript came **35–40 ms** after the turn ended (before: 250–290 ms).
+  - No caption came after the transcript.
+- Tests: captions while talking, after an STT reconnect, and from the final flush (with a slow send). Mutation check: 16/16 caught. A "captions not flushed before the transcript" mutation first survived; the final-flush test now catches it.
+
+**Head-start search** (your choice: reuse when close).
+- A/B with `latency_tests/head_start_latency.py`, 8 questions per side, interleaved:
+  - Search wait when reused: **0 ms** (5/8 questions).
+  - Plain: median **686 ms** (464–899).
+  - Missed: median 511 ms, so no cost when it doesn't apply.
+- Time to first answer text didn't show the gain: Gemini's own time varied 0.9–8.7 s per call that hour (free tier), far more than the ~0.7 s saved. The saving is on the search wait, which the A/B measures directly.
+
+**The old voice path removed** (your go-ahead): `app/routes/voice.py`, `app/frontend/voice.html`, `app/services/VAD.py`, `app/services/STT.py`, `stream_rag_response` and its `after_search` hook. Its 5 tool-call tests were ported to `stream_answer`. `/ws/voice/x` now returns 404, and `/voice/livekit` returns 200.
+
+**Blocked: Cartesia's credits ran out** (HTTP 402) during the last live run. The failure handling worked as designed (reply failed, reconnect refused, session kept listening). But no live check that needs TTS can run until the account is topped up.
+
+**Independent review.** It found 2 real bugs, both fixed with tests that fail on the old code:
+1. **Caption tasks leaked when the room closed mid-turn.** A failing caption send was then never retrieved. They are now cancelled and gathered in `run()`'s `finally`.
+2. **`close_enough` split Hindi words into single letters**, so "मोहन की शिक्षा" counted as close to "राहुल की शिक्षा क्या है" (wrong results reused). Fixed with a Devanagari-aware tokenizer and Hindi stopwords.
+
+Also from the review:
+- The caption flush before `finalize()` (one send's delay every turn) now runs only on the error path.
+- The "from the head start" log count now excludes fallbacks.
+- `STT_latency*` scripts are marked as pre-Phase 7.
+- A lesson that pointed at the deleted old-route test was reworded.
+
+`uv run pytest` → 149 passed (3 runs). Lint (`ruff --select F`): 10 findings, all in files this phase didn't touch.

@@ -1,6 +1,7 @@
 from types import SimpleNamespace as NS
 
 import app.services.streaming as streaming
+from app.voice.events import Searching
 
 
 def chunk(content=None, tool_calls=None, finish_reason=None):
@@ -21,6 +22,14 @@ class FakeStream:
     async def _iter(self):
         for c in self._chunks:
             yield c
+
+
+async def answer(question):
+    """Runs stream_answer on a one-message history; returns (text, searched?, history)."""
+    history = [{"role": "user", "content": question}]
+    events = [e async for e in streaming.stream_answer(history)]
+    text = "".join(e for e in events if isinstance(e, str))
+    return text, any(isinstance(e, Searching) for e in events), history
 
 
 def fake_completions(responses):
@@ -45,16 +54,11 @@ async def test_tool_call_ending_with_stop_still_runs_the_search(monkeypatch):
     searched = []
     monkeypatch.setattr(streaming, "search_documents", lambda q: searched.append(q) or "doc text")
 
-    spoken = []
-
-    async def on_text(text):
-        spoken.append(text)
-
-    result = await streaming.stream_rag_response("how many?", [], text_chunk_callback=on_text)
+    text, used_rag, _ = await answer("how many?")
 
     assert searched == ["leetcode"]
-    assert result["used_rag"] is True
-    assert "".join(spoken) == "He solved 400 problems."
+    assert used_rag is True
+    assert text == "He solved 400 problems."
     assert len(calls) == 2
 
 
@@ -67,10 +71,10 @@ async def test_tool_call_ending_with_tool_calls_reason_still_works(monkeypatch):
     monkeypatch.setattr(streaming.client.chat.completions, "create", create)
     monkeypatch.setattr(streaming, "search_documents", lambda q: "doc")
 
-    result = await streaming.stream_rag_response("q", [])
+    text, used_rag, _ = await answer("q")
 
-    assert result["used_rag"] is True
-    assert result["answer"] == "ok"
+    assert used_rag is True
+    assert text == "ok"
 
 
 async def test_search_results_are_sent_back_as_a_tool_message(monkeypatch):
@@ -81,7 +85,7 @@ async def test_search_results_are_sent_back_as_a_tool_message(monkeypatch):
     monkeypatch.setattr(streaming.client.chat.completions, "create", create)
     monkeypatch.setattr(streaming, "search_documents", lambda q: "doc")
 
-    await streaming.stream_rag_response("q", [])
+    await answer("q")
 
     followup = calls[1]["messages"]
     assistant, tool = followup[-2], followup[-1]
@@ -106,7 +110,7 @@ async def test_parallel_tool_calls_all_run_and_share_one_assistant_message(monke
     searched = []
     monkeypatch.setattr(streaming, "search_documents", lambda q: searched.append(q) or f"doc about {q}")
 
-    await streaming.stream_rag_response("q", [])
+    await answer("q")
 
     assert sorted(searched) == ["education", "leetcode"]
     followup = calls[1]["messages"]
@@ -126,40 +130,6 @@ async def test_arguments_split_across_deltas_are_joined(monkeypatch):
     searched = []
     monkeypatch.setattr(streaming, "search_documents", lambda q: searched.append(q) or "doc")
 
-    await streaming.stream_rag_response("q", [])
+    await answer("q")
 
     assert searched == ["x"]
-
-
-
-class FakeWebSocket:
-    def __init__(self):
-        self.sent = []
-
-    async def send_json(self, data):
-        self.sent.append(data)
-
-
-async def test_old_route_sends_generating_after_the_search_even_if_the_answer_then_fails(monkeypatch):
-    # Review finding: "Generating answer" moved to the first answer text and vanished on the failure path.
-    calls = []
-
-    async def create(**kwargs):
-        calls.append(kwargs)
-        if len(calls) == 1:
-            return FakeStream([chunk(tool_calls=[tool_call("search_documents", '{"query": "q"}')])])
-        raise RuntimeError("429")
-
-    monkeypatch.setattr(streaming.client.chat.completions, "create", create)
-    monkeypatch.setattr(streaming, "search_documents", lambda q: "doc")
-    ws = FakeWebSocket()
-
-    result = await streaming.stream_rag_response("q", [], websocket=ws)
-
-    assert [m.get("message", m["type"]) for m in ws.sent] == [
-        "Processing your question...",
-        "🔍 Searching documents...",
-        "✨ Generating answer...",
-        "Error: 429",
-    ]
-    assert result["error"] == "429"

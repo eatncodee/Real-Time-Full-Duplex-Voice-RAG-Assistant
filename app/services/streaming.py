@@ -1,4 +1,4 @@
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator
 from contextlib import aclosing
 
 from openai import AsyncOpenAI
@@ -7,6 +7,7 @@ from app.services.rag import search_tool, search_documents
 from app.voice.events import Searching
 import json
 import asyncio
+import re
 import logging
 import time
 
@@ -43,6 +44,29 @@ class LlmTimeout(Exception):
     pass
 
 
+# A head-start search on the user's own words is reused for the model's query when this share of the query's
+# content words appear in the user's words. A follow-up like "what about his projects?" becomes a query with a
+# name in it that the user never said, so it falls below this and is searched as the model wrote it.
+REUSE_MIN_OVERLAP = 0.6
+_STOPWORDS = frozenset(
+    "a an the of in on at to for from by with about and or is are was were be been what which who whom whose "
+    "how when where why do does did can could tell me my his her their its this that these those s "
+    # Hindi: Sarvam writes Hindi speech in Devanagari.
+    "की का के है हैं था थी क्या में से को ने और या कौन कैसे कब कहाँ कितना कितने उसका उसकी उसके उसने मेरा मेरी "
+    "मेरे ये यह वह वो इस उस पर भी तो".split()
+)
+
+
+def _content_words(text: str) -> set[str]:
+    # \w alone splits Devanagari words at vowel signs and virama (Unicode category M) into single letters.
+    return {w for w in re.findall(r"[\w\u0900-\u097F]+", text.lower()) if w not in _STOPWORDS}
+
+
+def close_enough(query: str, said: str) -> bool:
+    words = _content_words(query)
+    return bool(words) and len(words & _content_words(said)) / len(words) >= REUSE_MIN_OVERLAP
+
+
 async def _stream(**request) -> AsyncIterator:
     """client.chat.completions.create(stream=True) with a timeout on the first chunk and between chunks.
 
@@ -77,16 +101,42 @@ async def stream_answer(
     *,
     system: str = SYSTEM_INSTRUCTION,
     reasoning_effort: str | None = None,
-    after_search: Callable[[], Awaitable[None]] | None = None,
+    head_start: str | None = None,
 ) -> AsyncIterator[str | Searching]:
     """Streams the answer to the conversation in `history` as text deltas.
 
     If the model calls search_documents, yields Searching, runs every search concurrently, appends the
     tool-call and tool messages to `history`, and streams the follow-up answer. The caller appends the
-    final assistant message. `after_search` runs once the searches finish, before the follow-up call.
+    final assistant message.
+
+    `head_start` (the user's words) is searched while the first call runs; a tool query close to it reuses
+    that result instead of waiting for a new search.
     """
     extra = {"reasoning_effort": reasoning_effort} if reasoning_effort else {}
     function_calls = []
+    early = asyncio.create_task(asyncio.to_thread(search_documents, head_start)) if head_start else None
+    try:
+        async with aclosing(_answer(history, system, extra, function_calls, early, head_start)) as answer:
+            async for event in answer:
+                yield event
+    finally:
+        if early and not early.done():
+            early.cancel()  # the thread finishes its search anyway; only the wait is dropped
+        if early:
+            await asyncio.gather(early, return_exceptions=True)
+
+
+async def _search(query: str, early: asyncio.Task | None, head_start: str | None) -> tuple[str, bool]:
+    """The results for `query`, and whether they came from the head start."""
+    if early and close_enough(query, head_start):
+        try:
+            return await early, True
+        except Exception:  # noqa: BLE001 - fall back to searching the query itself
+            log.warning("head-start search failed; searching %r", query, exc_info=True)
+    return await asyncio.to_thread(search_documents, query), False
+
+
+async def _answer(history, system, extra, function_calls, early, head_start) -> AsyncIterator[str | Searching]:
     # Gemini now and then streams nothing but a "stop" (docs/progress.md, Phase 4). Ask once more when a call
     # produced neither text nor a tool call; with nothing yielded yet, the retry can't repeat any text.
     for attempt in range(EMPTY_ANSWER_ATTEMPTS):
@@ -137,8 +187,10 @@ async def stream_answer(
     queries = [(json.loads(fc["arguments"]) if fc["arguments"] else {}).get("query", "") for fc in function_calls]
     yield Searching(queries)
     started = time.perf_counter()
-    results = await asyncio.gather(*(asyncio.to_thread(search_documents, q) for q in queries))
-    log.info("search: %.0f ms for %d queries", (time.perf_counter() - started) * 1000, len(queries))
+    searched = await asyncio.gather(*(_search(q, early, head_start) for q in queries))
+    results = [r for r, _ in searched]
+    reused = sum(1 for _, from_head_start in searched if from_head_start)
+    log.info("search: %.0f ms for %d queries (%d from the head start)", (time.perf_counter() - started) * 1000, len(queries), reused)
 
     # One assistant message carries every call, then one tool message answers each.
     tool_calls = []
@@ -154,8 +206,6 @@ async def stream_answer(
     history.append({"role": "assistant", "content": None, "tool_calls": tool_calls})
     for fc, search_results in zip(function_calls, results):
         history.append({"role": "tool", "tool_call_id": fc["id"], "content": f"Search Results: {search_results}"})
-    if after_search:
-        await after_search()
 
     for attempt in range(EMPTY_ANSWER_ATTEMPTS):
         wrote = False
@@ -180,43 +230,3 @@ async def stream_answer(
         if wrote:
             break
         log.warning("Gemini sent an empty answer after the search (attempt %d)", attempt + 1)
-
-
-async def stream_rag_response(user_message: str, conversation_history: list | None = None, websocket=None, text_chunk_callback=None):
-    """The old WebSocket route's wrapper around stream_answer."""
-    if conversation_history is None:
-        conversation_history = []
-    try:
-        if websocket:
-            await websocket.send_json({"type": "status", "message": "Processing your question..."})
-
-        answer = ""
-        used_rag = False
-
-        async def generating() -> None:
-            if websocket:
-                await websocket.send_json({"type": "status", "message": "✨ Generating answer..."})
-
-        async for event in stream_answer(conversation_history, after_search=generating):
-            if isinstance(event, Searching):
-                used_rag = True
-                answer = ""  # the history keeps only the answer given after the search, as before
-                if websocket:
-                    await websocket.send_json({"type": "status", "message": "🔍 Searching documents..."})
-                continue
-            answer += event
-            if websocket:
-                await websocket.send_json({"type": "answer", "chunk": event})
-            if text_chunk_callback:
-                await text_chunk_callback(event)
-
-        conversation_history.append({"role": "assistant", "content": answer})
-        if websocket:
-            await websocket.send_json({"type": "done", "used_rag": used_rag, "conversation_history": conversation_history})
-        return {"answer": answer, "used_rag": used_rag, "conversation_history": conversation_history}
-
-    except Exception as e:
-        error_message = f"Error: {str(e)}"
-        if websocket:
-            await websocket.send_json({"type": "error", "message": error_message})
-        return {"answer": error_message, "used_rag": False, "error": str(e)}

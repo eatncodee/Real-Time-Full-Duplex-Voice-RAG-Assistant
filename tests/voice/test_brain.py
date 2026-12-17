@@ -65,7 +65,8 @@ async def test_document_question_yields_searching_then_the_answer(monkeypatch):
     events = await collect(brain, "how many problems?")
 
     assert events == [Searching(["leetcode"]), "He solved 400 problems."]
-    assert searched == ["leetcode"]
+    # The user's words get a head-start search; "leetcode" shares no words with them, so it is searched too.
+    assert sorted(searched) == ["how many problems?", "leetcode"]
     assert [m["role"] for m in brain.history] == ["user", "assistant", "tool", "assistant"]
     assert brain.history[-1] == {"role": "assistant", "content": "He solved 400 problems."}
     assert all(call["reasoning_effort"] == "low" for call in llm.calls)
@@ -302,3 +303,102 @@ async def test_the_first_chunk_limit_covers_the_request_and_the_first_chunk_toge
 
     monkeypatch.setattr(streaming.client.chat.completions, "create", slow_headers)
     assert await asyncio.wait_for(collect(Brain(), "hi"), 2) == [NO_ANSWER]
+
+
+
+# --- Phase 7: head-start search -----------------------------------------------------------------------------
+
+
+def test_a_query_is_close_enough_when_most_of_its_words_were_said():
+    from app.services.streaming import close_enough
+
+    assert close_enough("Rudraksh education", "What is Rudraksh's education background?")
+    assert close_enough("Rudraksh education background", "what is rudraksh's education")
+    # A follow-up: the model names who "his" is, which the user never said.
+    assert not close_enough("Rudraksh projects", "what about his projects?")
+    assert not close_enough("leetcode", "how many problems?")
+    assert not close_enough("Rudraksh skills", "रुद्राक्ष के कौशल क्या हैं?")
+    assert not close_enough("the", "the")  # nothing but stopwords
+    # Hindi against Hindi: words must stay whole (vowel signs and virama included), not fall apart into letters.
+    assert not close_enough("मोहन की शिक्षा", "राहुल की शिक्षा क्या है")
+    assert close_enough("राहुल की शिक्षा", "राहुल की शिक्षा क्या है")
+
+
+def slow_search(monkeypatch, delay):
+    import time
+
+    searched = []
+
+    def search(q):
+        searched.append(q)
+        time.sleep(delay)
+        return f"results for {q}"
+
+    monkeypatch.setattr(streaming, "search_documents", search)
+    return searched
+
+
+class SlowLLM(FakeLLM):
+    async def create(self, **kwargs):
+        import asyncio
+
+        await asyncio.sleep(0.3)  # Gemini's first call takes about as long as a search
+        return await super().create(**kwargs)
+
+
+async def test_a_close_query_reuses_the_head_start_and_answers_sooner(monkeypatch):
+    import time
+
+    SlowLLM(monkeypatch, [chunk(tool_calls=[tool_call("Rudraksh education")])], [chunk("B.Tech.")])
+    searched = slow_search(monkeypatch, 0.3)
+    brain = Brain()
+
+    started = time.perf_counter()
+    events = await collect(brain, "What is Rudraksh's education?")
+    took = time.perf_counter() - started
+
+    assert events == [Searching(["Rudraksh education"]), "B.Tech."]
+    assert searched == ["What is Rudraksh's education?"]  # one search, started before the model asked
+    assert brain.history[2]["content"] == "Search Results: results for What is Rudraksh's education?"
+    assert took < 0.3 + 0.3 + 0.3 - 0.15  # two LLM calls; the search overlapped the first
+
+
+async def test_a_follow_up_query_is_searched_as_the_model_wrote_it(monkeypatch):
+    FakeLLM(monkeypatch, [chunk(tool_calls=[tool_call("Rudraksh projects")])], [chunk("Two.")])
+    searched = slow_search(monkeypatch, 0)
+    brain = Brain()
+
+    await collect(brain, "what about his projects?")
+
+    assert sorted(searched) == ["Rudraksh projects", "what about his projects?"]
+    assert brain.history[2]["content"] == "Search Results: results for Rudraksh projects"
+
+
+async def test_a_failed_head_start_falls_back_to_searching_the_query(monkeypatch):
+    FakeLLM(monkeypatch, [chunk(tool_calls=[tool_call("Rudraksh education")])], [chunk("B.Tech.")])
+    calls = []
+
+    def search(q):
+        calls.append(q)
+        if len(calls) == 1:
+            raise RuntimeError("embedding API 429")
+        return "fresh results"
+
+    monkeypatch.setattr(streaming, "search_documents", search)
+    brain = Brain()
+
+    assert await collect(brain, "Rudraksh education?") == [Searching(["Rudraksh education"]), "B.Tech."]
+    assert brain.history[2]["content"] == "Search Results: fresh results"
+
+
+async def test_an_answer_without_a_search_does_not_wait_for_the_head_start(monkeypatch):
+    import time
+
+    FakeLLM(monkeypatch, [chunk("Paris.")])
+    slow_search(monkeypatch, 0.5)
+
+    started = time.perf_counter()
+    reply = Brain().respond("capital of France?")
+    assert await anext(reply) == "Paris."
+    await reply.aclose()
+    assert time.perf_counter() - started < 0.3
