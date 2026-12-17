@@ -1,140 +1,208 @@
 # 🎙️ Real-Time Voice Assistant with RAG
 
-### A full-duplex voice AI system that lets you have a natural spoken conversation with your documents.
-#### Built with FastAPI · GPT-4o-mini · Sarvam AI · Cartesia Sonic-3
+### Talk to your documents. Interrupt any time. Every stage streams.
+#### FastAPI · LiveKit · Silero VAD · Sarvam streaming STT · Gemini 2.5 Flash · Cartesia Sonic-3 · ChromaDB
 
----
-
-## The Problem with Most Voice Bots
-
-They follow a rigid loop — listen → think → speak → repeat. You have to wait for the bot to finish before you can say anything. It feels robotic.
-
-This system runs all three in parallel. While the AI is speaking, it is already listening. Interrupt it mid-sentence and it immediately drops what it was saying, processes your new input, and responds — like a real conversation.
+You speak in the browser. Your audio reaches the server over LiveKit (WebRTC) and is transcribed **while you talk**. Gemini decides whether to search your uploaded documents, and its answer is spoken **sentence by sentence as it is written**. Talk over the bot and it stops within about half a second, keeping in its history only what you actually heard.
 
 ---
 
 ## 🎥 Demo
+
+> Recorded with the earlier WebSocket version; the pipeline below replaced it.
+
 ![Project Demo](app/demo/GIF_demo.gif)
 
-### Full walkthrough video (with sound):
 <video src="https://github.com/user-attachments/assets/3807d2d7-48f9-44b1-bc6a-f7366b1ec7a0" width="100%" controls>
 </video>
 
 ---
 
-## ✨ Key Features
+## ✨ What it does
 
-- 🗣️ **Full-Duplex Voice Interaction** — Persistent, two-way audio streaming via WebSockets. The system listens even while it is speaking, creating a truly fluid conversation loop.
-
-- 🧠 **Intelligent Decision Making** — Powered by GPT-4o-mini with native Tool Calling. Autonomously decides per query whether to search your documents via ChromaDB or answer from general knowledge.
-
-- 🚫 **Real-Time Barge-in** — An `asyncio.Event` kill-switch instantly terminates the active TTS stream the moment your voice is detected, letting you interrupt naturally.
-
-- ⚡ **Parallel Pipeline Architecture** — STT, LLM, and TTS run in a pipelined fashion. The AI starts speaking the first sentence while the rest of the response is still being generated.
-  - 🦻 **Ear** (Sarvam AI) — `saarika:v2.5` for multilingual speech recognition with auto language detection
-  - 🧠 **Brain** (GPT-4o-mini) — Tool calling + ChromaDB RAG for document-grounded answers
-  - 🔊 **Mouth** (Cartesia) — `sonic-3` for realistic 44.1kHz streaming audio
-
-- 📜 **Persistent Context Memory** — Conversation history survives interruptions. Ask follow-ups like *"Wait, go back to what you said before"* and it will know.
-
-- 📥 **Seamless Document Ingestion** — Upload PDFs and they are automatically chunked, embedded with `text-embedding-3-small`, and stored in ChromaDB for instant retrieval.
-
----
-
-
-
-## 🏗️ How It Works
-
-```
-Browser Mic
-    │  Int16 PCM @ 16kHz
-    ▼
-Custom VAD (SilenceDetector)
-    │  triggers after 0.8s silence
-    ▼
-Sarvam AI STT  →  GPT-4o-mini  →  Cartesia TTS
-  saarika:v2.5     tool calling     sonic-3
-  auto language    ChromaDB RAG     pcm_f32le @ 44.1kHz
-                       │
-    ◄──────────────────┘
-    audio chunks stream back as they are generated
-    browser plays first chunk before full response is done
-```
-
-**🦻 Ear** — `SilenceDetector` runs RMS volume analysis on every incoming PCM chunk. Triggers after 0.8 seconds of post-speech silence.
-
-**🧠 Brain** — GPT-4o-mini with tool calling. Decides per query whether to search ChromaDB or answer from general knowledge. Full conversation history passed every turn.
-
-**🔊 Mouth** — Cartesia WebSocket stays persistent across sentences. Text is split into sentences and streamed in — first audio chunk arrives before the full response is generated.
+- **Streaming end to end.** No stage waits for the whole of the previous one:
+  - The mic streams to STT during speech.
+  - The LLM's text is cut into sentences as it arrives.
+  - Each sentence goes into one ongoing TTS reply.
+  - Audio is played as soon as each chunk is synthesised.
+- **Barge-in.** A second, stricter VAD listens while the bot speaks. 300 ms of real speech stops the bot, which also cancels TTS and the LLM; coughs and the bot's own echo don't. Your interrupting words become the next question.
+- **Document answers (RAG).** Gemini calls a `search_documents` tool only when the question needs your documents.
+  - A short filler line ("let me check that") covers the search.
+  - Your own words are searched while Gemini decides, so the result is often ready before it asks.
+- **Live captions.** Your words appear on the page every second or two while you're still speaking.
+- **Hindi and English.** Sarvam handles Hindi, English and code-mixed speech. Cartesia speaks Hindi answers without any language setting.
+- **No silent failures:**
+  - Every external call has a time limit.
+  - STT failing → "Sorry, I didn't catch that".
+  - LLM or TTS failing → an apology, after reconnecting TTS if it dropped.
+- **Measured and tested:**
+  - A JSON latency line for every turn.
+  - Live check scripts against real services.
+  - A mutation check that breaks each guarded behaviour on purpose and requires a test to fail.
 
 ---
 
-## 🚫 Barge-in
+## 🏗️ How it works
 
-The moment your voice is detected while the AI is speaking, an `asyncio.Event` kill switch fires — cancelling the active TTS stream instantly.
-
-```python
-async for audio_chunk in text_to_speech(response):
-    if barge_in_event.is_set():
-        break  # drop everything, go back to listening
-    await websocket.send_bytes(audio_chunk)
+```mermaid
+flowchart LR
+  mic[Browser mic] -->|LiveKit audio track| bot[LiveKitBot]
+  bot -->|16 kHz frames| vad[Silero VAD]
+  vad -->|speech + 300 ms pre-roll| stt[Sarvam streaming STT<br/>saaras:v3]
+  stt -->|captions, transcript| brain[Brain<br/>Gemini 2.5 Flash + tool call]
+  brain -. head-start search .-> chroma[(ChromaDB)]
+  brain -->|text deltas| chunk[Sentence chunker]
+  chunk -->|sentences| tts[Cartesia Sonic-3<br/>one context per reply]
+  tts -->|24 kHz PCM| bot
+  bot -->|LiveKit audio track| spk[Browser speaker]
+  vad -. barge-in .-> bot
 ```
 
----
+**One turn:**
+1. **Listening.**
+   - Silero VAD runs on every 32 ms of mic audio.
+   - When speech starts, the last 300 ms before it and everything after are streamed to Sarvam over a WebSocket that was opened in advance.
+   - 700 ms of silence ends the turn.
+   - Sarvam has already transcribed most of the speech, so the final transcript comes back about 40 ms later.
+2. **Thinking.**
+   - The `Brain` keeps this conversation's history and sends it to Gemini with the `search_documents` tool.
+   - Meanwhile your words are searched in ChromaDB.
+   - If Gemini asks for a search whose query mostly repeats your words, that result is used straight away. Otherwise Gemini's query is searched as written.
+3. **Speaking.**
+   - Gemini's text is split into sentences (never inside numbers or markdown), cleaned for speech, and pushed into a single Cartesia reply.
+   - Each audio chunk goes onto the bot's LiveKit track.
+   - The page receives state, transcript, caption and metrics messages on LiveKit text streams.
+4. **Interrupted?**
+   1. Read how much of the reply has played.
+   2. Clear the playout queue.
+   3. Cancel Cartesia and Gemini.
+   4. Save only the fully heard sentences to history.
+   5. Hand your speech to the next turn.
 
-## 🛠️ Tech Stack
+The media layer (`app/voice/livekit_bot.py`) knows rooms and audio, nothing about RAG. The turn logic (`app/voice/session.py`) knows turns, nothing about WebRTC.
 
-| Layer | Technology | Model |
-|---|---|---|
-| Backend | FastAPI + Python 3.12 | — |
-| STT | Sarvam AI | `saarika:v2.5` |
-| LLM | OpenAI | `gpt-4o-mini` |
-| Embeddings | OpenAI | `text-embedding-3-small` |
-| TTS | Cartesia | `sonic-3` |
-| Vector DB | ChromaDB | Local persistent |
-| Concurrency | asyncio | Parallel pipeline |
-| Frontend | Web Audio API | — |
+The detailed design is in [docs/voice-pipeline.md](docs/voice-pipeline.md), and the measurements and review history in [docs/progress.md](docs/progress.md).
 
 ---
 
 ## ⚡ Latency
 
-| Stage | Typical |
-|---|---|
-| VAD trigger | < 50ms |
-| Sarvam STT | 400–700ms |
-| GPT-4o-mini first token | 500–900ms |
-| Cartesia first audio chunk | < 100ms |
-| **Time to first audio** | **~2–3 seconds** |
+Measured live over LiveKit Cloud, from the user's last word. "Before" is the old WebSocket version (RMS VAD, batch STT, sequential search) on the same document question.
+
+| | Before | Now |
+|---|---|---|
+| Turn end detected | 1028 ms | ~700 ms (the silence window) |
+| Transcript ready after the turn ends | ~550 ms | **35–40 ms** |
+| Something audible on a document question | 5.3 s (median, first answer audio) | the filler from ~2.1 s (server clock) |
+| Search wait before the answer | 0.45–0.9 s | **0 ms** when the head start is reused |
+| Answer audio, no search needed | — | 1.6 s server / 2.6 s heard |
+| Bot stops after you talk over it | — | 0.53–0.80 s |
+
+Everything except the LLM is now small. On a free-tier Gemini key, one LLM call takes anywhere from 0.7 to 8 s, and that dominates the end-to-end time.
 
 ---
 
-## 📁 Project Structure
+## 🛠️ Tech stack
+
+| Layer | Technology |
+|---|---|
+| Backend | FastAPI, Python 3.14, asyncio, [uv](https://docs.astral.sh/uv/) |
+| Transport | LiveKit Cloud: `livekit` rtc SDK on the server (hand-rolled, no livekit-agents), `livekit-client` in the browser |
+| Voice activity | Silero VAD v5 (ONNX, onnxruntime) |
+| Speech-to-text | Sarvam AI streaming WebSocket, `saaras:v3` |
+| LLM | Gemini 2.5 Flash through its OpenAI-compatible API, streamed, with tool calling |
+| Embeddings | `gemini-embedding-001` |
+| Vector DB | ChromaDB (local, persistent) |
+| Text-to-speech | Cartesia `sonic-3` WebSocket, `pcm_s16le` at 24 kHz |
+
+---
+
+## 🚀 Running it
+
+1. **Install:**
+   ```bash
+   uv sync
+   ```
+2. **Configure:** copy `.env.example` to `.env` and fill in:
+   - `key`: your Gemini API key (chat and embeddings)
+   - `Sarvam_key`
+   - `Cartesia_key`
+   - `LIVEKIT_URL`, `LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET`: from a LiveKit Cloud project (the free tier is enough)
+3. **Start:**
+   ```bash
+   uv run uvicorn app.main:app --port 8000
+   ```
+4. **Add documents:** upload PDF or DOCX files with `POST /documents/upload-file`. The API docs are at `http://localhost:8000/docs`.
+5. **Talk:** open `http://localhost:8000/voice/livekit`, press **Start** and allow the microphone.
+
+**API**
+
+| Route | Purpose |
+|---|---|
+| `GET /voice/livekit` | The voice page |
+| `POST /voice/session` | Creates a LiveKit room, starts the bot in it, returns `{url, token, room}` |
+| `GET /voice/status` | Live voice sessions and asyncio tasks (to check that ended sessions leave nothing behind) |
+| `/documents/*` | Upload, list and delete documents |
+| `/chat/*` | Text chat over the same RAG |
+
+---
+
+## ✅ Tests and checks
+
+```bash
+uv run pytest                                  # unit and integration tests, with fakes for every service
+uv run python scripts/mutation_check.py        # breaks each guarded behaviour; every line must say CAUGHT
+```
+
+Live checks against the real services (they use API credit; most need the server running):
+
+```bash
+uv run python latency_tests/livekit_turn_check.py latency_tests/golden_test.wav 2   # full spoken turns
+uv run python latency_tests/livekit_barge_in_check.py                              # talk over the answer
+uv run python latency_tests/livekit_tts_drop_check.py                              # cut Cartesia mid-answer
+uv run python latency_tests/livekit_cleanup_check.py 5                             # 5 sessions, nothing left behind
+uv run python latency_tests/head_start_latency.py                                  # head-start search A/B (Gemini only)
+```
+
+Each answered turn logs one line such as:
 
 ```
-├── app/
-│   ├── demo/
-│   │   ├── GIF_demo.gif      # High-speed barge-in preview
-│   │   └── Video.mp4         # Raw demo recording
-│   ├── frontend/
-│   │   ├── chat.html         # Standard chat interface
-│   │   └── livekit.html      # Voice page (LiveKit), served at /voice/livekit
-│   ├── routes/
-│   │   ├── chat.py           # REST endpoints
-│   │   ├── documents.py      # PDF upload & ingestion logic
-│   │   └── livekit_voice.py  # POST /voice/session: starts the bot in a LiveKit room
-│   └── services/
-│       ├── rag.py            # GPT-4o-mini + Tool calling logic
-│       ├── streaming.py      # Async stream handlers
-│       ├── embedding.py      # OpenAI text-embedding-3-small
-│       └── database.py       # ChromaDB connection & management
-├── audio/
-│   ├── audio_convert.py      # Sample rate & format conversion
-│   ├── audio_play.py         # Local playback utilities
-│   └── record_audio.py       # CLI recording for testing
-├── chroma_db/                # Local vector store persistence
-├── .env                      # API Keys (OpenAI, Sarvam, Cartesia)
-├── requirements.txt          # Project dependencies
-└── README.md                 # Project documentation
+turn_summary {"room": "voice-…", "turn": 1, "speech_end_to_transcript_ms": 40, "speech_end_to_search_ms": 1501, "speech_end_to_first_audio_ms": 1628, …}
+```
 
 ---
+
+## 📁 Project structure
+
+```
+app/
+├── main.py                    # FastAPI app; warms ChromaDB and the VAD model at startup
+├── config.py                  # settings from .env
+├── database.py                # ChromaDB collection
+├── frontend/
+│   ├── livekit.html           # the voice page
+│   └── chat.html              # text chat page
+├── routes/
+│   ├── livekit_voice.py       # /voice: session, status, page
+│   ├── documents.py           # /documents: upload and manage
+│   └── chat.py                # /chat
+├── services/
+│   ├── streaming.py           # stream_answer: Gemini streaming, tool calls, head-start search, time limits
+│   ├── rag.py                 # search tool definition and search_documents
+│   ├── embedding.py           # Gemini embeddings
+│   ├── file_process.py        # PDF/DOCX text extraction and chunking
+│   └── fillers.py             # lines spoken while searching
+└── voice/
+    ├── livekit_bot.py         # media layer: room, mic in, audio out, text-stream topics
+    ├── session.py             # turn loop: listen, answer, speak, barge-in, spoken failures
+    ├── brain.py               # per-session history around stream_answer
+    ├── vad/silero.py          # Silero VAD (ONNX)
+    ├── stt/sarvam_stream.py   # Sarvam streaming STT
+    ├── tts/cartesia_stream.py # Cartesia streaming TTS
+    ├── text/                  # sentence chunker, TTS text cleaning
+    └── fakes.py               # fake STT/TTS for tests
+docs/                          # plan, design, progress and measurements
+latency_tests/                 # live checks and benchmarks
+scripts/mutation_check.py      # checks that the tests catch broken behaviour
+tests/                         # pytest suite
+```
