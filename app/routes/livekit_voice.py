@@ -31,6 +31,12 @@ async def page() -> FileResponse:
     return FileResponse(PAGE)
 
 
+@router.get("/status")
+async def status() -> dict:
+    """Live sessions and asyncio tasks in this process, to check that ended sessions leave nothing behind."""
+    return {"sessions": len(_sessions), "tasks": len(asyncio.all_tasks())}
+
+
 @router.post("/session")
 async def create_session() -> dict:
     if not (settings.LIVEKIT_URL and settings.LIVEKIT_API_KEY and settings.LIVEKIT_API_SECRET):

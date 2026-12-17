@@ -13,7 +13,7 @@ class FakeCartesia:
     """Speaks each transcript as one chunk per word, the way Cartesia's TTS WebSocket replies."""
 
     def __init__(self, mode: str = "normal"):
-        self.mode = mode  # "normal" | "silent" | "error" | "first-only" | "close-after-first"
+        self.mode = mode  # "normal" | "silent" | "error" | "first-only" | "close-after-first" | "abort-after-first"
         self.requests: list[dict] = []
         self.headers = None
         self.connections = 0
@@ -33,6 +33,9 @@ class FakeCartesia:
                 continue
             if self.mode == "close-after-first" and answered:
                 await ws.close()
+                return
+            if self.mode == "abort-after-first" and answered:
+                ws.transport.abort()  # a dropped network: no close handshake
                 return
             if self.mode == "error":
                 await ws.send(json.dumps({"type": "error", "error": "voice not found", "status_code": 400, "done": True, "context_id": context}))
@@ -250,3 +253,54 @@ async def test_concurrent_start_opens_one_connection(cartesia):
     assert fake.connections == 2  # one from the fixture, one from fresh
     await fresh.close()
     await started.close()
+
+
+
+async def test_a_dropped_connection_fails_the_reply_at_once_after_the_audio_already_received(cartesia):
+    # Live finding (docs/progress.md, Phase 6): after a network drop the reply waited out the 5 s chunk
+    # timeout, so the user heard 5 s of silence before the apology.
+    import time
+
+    _, synth = await cartesia("abort-after-first", chunk_timeout_s=5.0)
+    reply = synth.new_reply()
+    received = []
+
+    async def consume():
+        async for chunk in reply.chunks():
+            received.append(chunk.pcm)
+
+    consumer = asyncio.create_task(consume())
+    await reply.push("One two three.")
+    await asyncio.sleep(0.1)
+    started = time.perf_counter()
+    try:
+        await reply.push("Four five.")
+    except TtsError:
+        pass  # the send may already see the dead socket
+    with pytest.raises(TtsError, match="lost"):
+        await asyncio.wait_for(consumer, timeout=2)
+    assert time.perf_counter() - started < 1.0
+    assert [bytes(p) for p in received] == [b"One", b"two", b"three."]
+    await synth.close()
+
+
+async def test_a_lost_reply_does_not_wait_for_a_reconnect_to_cancel(cartesia):
+    # Review finding: cancelling after the drop made the SDK reconnect first (10 s with the network down).
+    _, synth = await cartesia("abort-after-first", chunk_timeout_s=5.0)
+    reply = synth.new_reply()
+
+    async def slow_cancel():
+        await asyncio.sleep(3)
+
+    reply._context.cancel = slow_cancel
+    consumer = asyncio.create_task(collect(reply))
+    await reply.push("One.")
+    await asyncio.sleep(0.1)
+    try:
+        await reply.push("Two.")
+    except TtsError:
+        pass
+    with pytest.raises(TtsError, match="lost"):
+        await asyncio.wait_for(consumer, timeout=1)
+    await reply.cancel()  # the session's own cancel must not wait either
+    await synth.close()

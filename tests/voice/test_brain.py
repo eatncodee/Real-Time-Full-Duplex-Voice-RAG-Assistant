@@ -219,3 +219,86 @@ async def test_barge_in_during_the_search_still_ends_history_on_an_assistant_mes
     assert brain.history[-1] == {"role": "assistant", "content": "Sure, let me check that for you.…"}
 
 
+
+async def test_an_llm_that_never_answers_times_out_into_the_apology(monkeypatch):
+    import asyncio
+
+    from app.voice.brain import NO_ANSWER
+
+    monkeypatch.setattr(streaming, "FIRST_CHUNK_TIMEOUT_S", 0.05)
+
+    async def hangs(**kwargs):
+        await asyncio.sleep(60)
+
+    monkeypatch.setattr(streaming.client.chat.completions, "create", hangs)
+    assert await asyncio.wait_for(collect(Brain(), "hi"), 2) == [NO_ANSWER]
+
+
+class ClosableStream:
+    def __init__(self, chunks, stall_after=None):
+        self.chunks, self.stall_after, self.closed = chunks, stall_after, False
+
+    def __aiter__(self):
+        return self._iter()
+
+    async def _iter(self):
+        import asyncio
+
+        for n, c in enumerate(self.chunks):
+            if n == self.stall_after:
+                await asyncio.sleep(60)
+            yield c
+
+    async def close(self):
+        self.closed = True
+
+
+async def test_a_stream_that_stalls_after_some_text_fails_the_reply_and_is_closed(monkeypatch):
+    import asyncio
+
+    import pytest
+
+    monkeypatch.setattr(streaming, "STALL_TIMEOUT_S", 0.05)
+    stream = ClosableStream([chunk("Half "), chunk("never")], stall_after=1)
+
+    async def create(**kwargs):
+        return stream
+
+    monkeypatch.setattr(streaming.client.chat.completions, "create", create)
+    with pytest.raises(streaming.LlmTimeout):
+        await asyncio.wait_for(collect(Brain(), "hi"), 2)
+    assert stream.closed
+
+
+async def test_the_http_stream_is_closed_when_the_reply_is_dropped_early(monkeypatch):
+    stream = ClosableStream([chunk("One. "), chunk("Two. "), chunk("Three.")])
+
+    async def create(**kwargs):
+        return stream
+
+    monkeypatch.setattr(streaming.client.chat.completions, "create", create)
+    reply = Brain().respond("hi")
+    await anext(reply)
+    await reply.aclose()  # barge-in
+    assert stream.closed
+
+
+async def test_the_first_chunk_limit_covers_the_request_and_the_first_chunk_together(monkeypatch):
+    # Review finding: each got its own 10 s, so the user could wait 20 s.
+    import asyncio
+
+    from app.voice.brain import NO_ANSWER
+
+    monkeypatch.setattr(streaming, "FIRST_CHUNK_TIMEOUT_S", 0.2)
+
+    class SlowFirstChunk(ClosableStream):
+        async def _iter(self):
+            await asyncio.sleep(0.15)
+            yield chunk("too late")
+
+    async def slow_headers(**kwargs):
+        await asyncio.sleep(0.15)
+        return SlowFirstChunk([])
+
+    monkeypatch.setattr(streaming.client.chat.completions, "create", slow_headers)
+    assert await asyncio.wait_for(collect(Brain(), "hi"), 2) == [NO_ANSWER]

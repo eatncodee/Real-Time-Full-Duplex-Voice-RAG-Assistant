@@ -188,6 +188,30 @@ next _listen: carry + frames since ─► normal VAD / pre-roll / STT ─► the
 
 That is above the plan's 300 ms target, by design. 320 ms of voiced speech is required before interrupting, and the rest is the trip through LiveKit. `BARGE_IN_MS` is the knob: 200 ms would stop ~120 ms sooner, at more risk of false interruptions.
 
+## Failures and operations (Phase 6)
+
+Every external call has a time limit, and no failure ends in silence.
+
+| Failure | Detected by | What the user hears | History |
+|---|---|---|---|
+| STT can't connect, or dies twice in one utterance | `SttError` | "Sorry, I didn't catch that. Could you say it again?" | unchanged |
+| LLM: no first chunk in 10 s, an error, or an empty answer before any text | `LlmTimeout` / exception / empty (retried once) | `NO_ANSWER` apology (from the brain) | the apology |
+| LLM stalls 10 s, or errors, after some text | `LlmTimeout` / exception | the text so far, then "Sorry, something went wrong while I was answering…" | what was heard + "…" |
+| Cartesia connection drops mid-answer | the socket closing (`wait_closed`), right after the audio already received | the received audio, then the apology on a reconnected socket (gap 10 ms–2.5 s live) | what was heard + "…" |
+| Cartesia silent while text waits | 5 s chunk timeout | same as above | same |
+| Cartesia can't reconnect | `start()` fails | nothing more; the session keeps listening, and the next reply tries again | what was heard |
+
+- The LLM request's HTTP stream is closed whenever its consumer stops: barge-in, timeout or error. `aclosing` runs through every generator layer, so this happens at once, not at garbage collection.
+- One JSON line per answered turn, for grepping and aggregating latency (ms from the end of speech):
+  `turn_summary {"room", "turn", "speech_end_to_transcript_ms", "speech_end_to_first_text_ms", "speech_end_to_search_ms", "speech_end_to_first_audio_ms", "interrupted", "failed"}`.
+  The per-call `LLM call 1/2` and `search` timings are logged next to it.
+- `GET /voice/status` → `{sessions, tasks}`: live sessions and asyncio tasks in the process.
+- Checks:
+  - `latency_tests/livekit_cleanup_check.py [N]`: N users join at once, hear the greeting and leave. Sessions must return to 0, tasks to the starting count, and no participant may remain in LiveKit.
+  - `latency_tests/livekit_tts_drop_check.py`: aborts Cartesia's socket mid-answer, live.
+  - `scripts/mutation_check.py`: breaks each guarded barge-in and failure behaviour and requires a test to fail.
+- Not done: Phase 6 plan item 5, persisting history in Mongo so it survives restarts. History lives only as long as the session; that's a product decision.
+
 ## Running the checks
 
 ```
@@ -197,6 +221,9 @@ uv run python latency_tests/tts_stream_latency.py [out.wav]
 uv run python latency_tests/brain_latency.py [runs] [efforts]           # Gemini + search, no audio (mind the 15/min quota)
 uv run uvicorn app.main:app --port 8000 && uv run python latency_tests/livekit_turn_check.py [wav] [turns] [expect]
 uv run python latency_tests/livekit_barge_in_check.py [question.wav] [interruption.wav]   # server running
+uv run python latency_tests/livekit_cleanup_check.py [N]                                    # server running
+uv run python latency_tests/livekit_tts_drop_check.py                                       # runs its own session
+uv run python scripts/mutation_check.py                                                     # every line must be CAUGHT
 uv run uvicorn app.main:app --port 8000 && uv run python latency_tests/baseline_ws_latency.py [wav] [runs]
 ```
 The latency scripts call the real Sarvam/Cartesia/Gemini APIs with the keys in `.env`.

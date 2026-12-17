@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Breaks the barge-in code on purpose, one way at a time, and checks the session tests catch each break.
+"""Breaks the voice session on purpose, one way at a time, and checks the session tests catch each break.
 
-Each mutation removes a behaviour the tests are meant to guard (from the Phase 5 review, docs/progress.md).
+Each mutation removes a behaviour the tests are meant to guard: barge-in (the Phase 5 review) and spoken
+failure handling (Phase 6). See docs/progress.md.
 A MISSED line means a test went soft. The file is always restored.
 
 Run:  uv run python scripts/mutation_check.py      (exit code 1 if any mutation is missed)
@@ -35,6 +36,25 @@ MUTATIONS = {
     "no carry trimming": ("            _trim_to(carry, MIC_SAMPLE_RATE * 2 * limit_ms // 1000)", "            pass"),
     "fixed 1 s carry": ("limit_ms = CARRY_MS if self._barge_vad.voiced_ms == 0 else MAX_CARRY_MS", "limit_ms = CARRY_MS"),
     "watcher error = barge-in": ("if watcher and watcher.done() and watcher.exception():", "if False:"),
+    # Phase 6: failures are spoken, not silent.
+    "no reply apology": ("        return await self._speak(_once(REPLY_FAILED), apology=True)", "        return None"),
+    "no TTS reconnect": (
+        "        if isinstance(failure, TtsError) and not await self._reconnect_tts():",
+        "        if isinstance(failure, TtsError) and False:",
+    ),
+    "no STT apology": (
+        "                    carry = await self._speak(_once(DIDNT_CATCH), apology=True)\n",
+        "",
+    ),
+    "apology retried": ("        if failure is None or apology:", "        if failure is None:"),
+    "heard not kept on failure": (
+        "        if failed_at is not None and record_heard and self._on_heard and feeder:",
+        "        if False:",
+    ),
+    "heard recorded when the reply never started": (
+        "        if failed_at is not None and record_heard and self._on_heard and feeder:",
+        "        if failed_at is not None and record_heard and self._on_heard:",
+    ),
 }
 
 
@@ -51,7 +71,7 @@ def main() -> None:
                 continue
             SESSION.write_text(original.replace(before, after))
             result = subprocess.run(
-                [sys.executable, "-m", "pytest", "-q", "-x", "tests/voice/test_session.py"],
+                [sys.executable, "-m", "pytest", "-q", "-x", "-p", "no:cacheprovider", "tests/voice/test_session.py"],
                 cwd=ROOT, capture_output=True, text=True, timeout=600,
             )
             caught = result.returncode != 0

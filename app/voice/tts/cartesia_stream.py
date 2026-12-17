@@ -58,7 +58,11 @@ class CartesiaStreamingSynthesizer:
         if not self._connection:
             raise TtsError("new_reply() before start()")
         context = self._connection.context(model_id=self._model_id, voice=self._voice, output_format=OUTPUT_FORMAT)
-        return CartesiaReply(context, self._chunk_timeout_s)
+        # The SDK's websockets connection (internal). Its close is how a dropped network shows up at once; the SDK
+        # only logs it and reconnects on the next send, leaving this reply to wait out the chunk timeout.
+        socket = getattr(self._connection, "_connection", None)
+        wait_closed = getattr(socket, "wait_closed", None)
+        return CartesiaReply(context, self._chunk_timeout_s, wait_closed)
 
     async def close(self) -> None:
         if self._connection:
@@ -66,10 +70,17 @@ class CartesiaStreamingSynthesizer:
             await connection.close()
 
 
+# After the socket closes, audio already received is still queued in the SDK and arrives within a loop tick or
+# two; wait this long for it before calling the reply lost.
+DRAIN_AFTER_CLOSE_S = 0.05
+
+
 class CartesiaReply:
-    def __init__(self, context, chunk_timeout_s: float):
+    def __init__(self, context, chunk_timeout_s: float, wait_closed=None):
         self._context = context
         self._chunk_timeout_s = chunk_timeout_s
+        self._wait_closed = wait_closed
+        self._lost = False
         self._pushed = 0
         self._flushed = 0
         self._ended = False
@@ -98,7 +109,9 @@ class CartesiaReply:
         if self._cancelled.is_set():
             return
         self._cancelled.set()
-        if self._finished:
+        # On a lost socket the SDK would reconnect just to send this cancel (up to its 10 s connect timeout
+        # when the network is down); the session reconnects anyway, so skip it.
+        if self._finished or self._lost:
             return
         try:
             await self._context.cancel()
@@ -109,6 +122,7 @@ class CartesiaReply:
         events = aiter(self._context.receive())
         cancelled = asyncio.create_task(self._cancelled.wait())
         next_event = asyncio.ensure_future(anext(events))
+        lost = asyncio.ensure_future(self._wait_closed()) if self._wait_closed else None
         new_input = None
         try:
             while True:
@@ -117,13 +131,19 @@ class CartesiaReply:
                 # Silence is normal while the LLM is still writing; it is a failure only while text is waiting.
                 waiting_for_audio = self._pushed > self._flushed or self._ended
                 done, _ = await asyncio.wait(
-                    {next_event, cancelled, new_input},
+                    {t for t in (next_event, cancelled, new_input, lost) if t},
                     timeout=self._chunk_timeout_s if waiting_for_audio else None,
                     return_when=asyncio.FIRST_COMPLETED,
                 )
                 new_input.cancel()
                 if cancelled in done:
                     return
+                if lost in done and next_event not in done:
+                    drained, _ = await asyncio.wait({next_event}, timeout=DRAIN_AFTER_CLOSE_S)
+                    if not drained:
+                        self._lost = True
+                        raise TtsError("Cartesia connection was lost; the rest of this reply's audio is lost")
+                    done = drained
                 if next_event not in done:
                     if new_input in done:
                         continue  # text arrived: wait again, now with a timeout
@@ -145,6 +165,8 @@ class CartesiaReply:
                     return
         finally:
             cancelled.cancel()
+            if lost:
+                lost.cancel()
             if new_input:
                 new_input.cancel()
             next_event.cancel()

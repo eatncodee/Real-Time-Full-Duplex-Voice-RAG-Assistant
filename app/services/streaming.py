@@ -1,4 +1,5 @@
 from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import aclosing
 
 from openai import AsyncOpenAI
 from app.config import settings
@@ -32,6 +33,43 @@ RULE: Answer directly if it's general knowledge. Only search for specific docume
 
 
 EMPTY_ANSWER_ATTEMPTS = 2
+# The OpenAI client waits up to 600 s by default. Free-tier Gemini took up to ~6 s for a first chunk in our
+# measurements (docs/progress.md, Phase 4), so 10 s means it is stuck; the voice brain then apologises.
+FIRST_CHUNK_TIMEOUT_S = 10.0
+STALL_TIMEOUT_S = 10.0
+
+
+class LlmTimeout(Exception):
+    pass
+
+
+async def _stream(**request) -> AsyncIterator:
+    """client.chat.completions.create(stream=True) with a timeout on the first chunk and between chunks.
+
+    Closes the HTTP response however it ends, including when the caller stops early (barge-in), so the
+    connection isn't left streaming until garbage collection.
+    """
+    response = None
+    first = True
+    loop = asyncio.get_running_loop()
+    first_deadline = loop.time() + FIRST_CHUNK_TIMEOUT_S  # one limit across the request and the first chunk
+    try:
+        response = await asyncio.wait_for(client.chat.completions.create(**request), FIRST_CHUNK_TIMEOUT_S)
+        chunks = aiter(response)
+        while True:
+            try:
+                limit = max(0.0, first_deadline - loop.time()) if first else STALL_TIMEOUT_S
+                chunk = await asyncio.wait_for(anext(chunks), limit)
+            except StopAsyncIteration:
+                return
+            first = False
+            yield chunk
+    except TimeoutError:
+        raise LlmTimeout(f"no first LLM chunk within {FIRST_CHUNK_TIMEOUT_S:.0f} s" if first else f"LLM stream stalled for {STALL_TIMEOUT_S:.0f} s") from None
+    finally:
+        close = getattr(response, "close", None)
+        if close:
+            await close()
 
 
 async def stream_answer(
@@ -54,7 +92,7 @@ async def stream_answer(
     for attempt in range(EMPTY_ANSWER_ATTEMPTS):
         wrote = False
         started = time.perf_counter()
-        response = await client.chat.completions.create(
+        response = _stream(
             model=settings.CHAT_MODEL,
             messages=[{"role": "system", "content": system}] + history,
             tools=[search_tool],
@@ -63,27 +101,29 @@ async def stream_answer(
             stream=True,
             **extra,
         )
-        async for chunk in response:
-            delta = chunk.choices[0].delta if chunk.choices else None
-            if not delta:
-                continue
-            if delta.tool_calls:
-                for tc in delta.tool_calls:
-                    # A delta with a name starts a new call (Gemini sends index=None, so index can't key them);
-                    # argument-only deltas continue the latest one.
-                    if tc.function and tc.function.name:
-                        function_calls.append({
-                            "id": tc.id,
-                            "name": tc.function.name,
-                            "arguments": "",
-                            # Gemini returns a thought signature here and expects it back with the tool call.
-                            "extra_content": getattr(tc, "extra_content", None),
-                        })
-                    if tc.function and tc.function.arguments and function_calls:
-                        function_calls[-1]["arguments"] += tc.function.arguments
-            if delta.content:
-                wrote = True
-                yield delta.content
+        # aclosing: a consumer that stops early (barge-in) must close the HTTP stream now, not at GC.
+        async with aclosing(response):
+            async for chunk in response:
+                delta = chunk.choices[0].delta if chunk.choices else None
+                if not delta:
+                    continue
+                if delta.tool_calls:
+                    for tc in delta.tool_calls:
+                        # A delta with a name starts a new call (Gemini sends index=None, so index can't key them);
+                        # argument-only deltas continue the latest one.
+                        if tc.function and tc.function.name:
+                            function_calls.append({
+                                "id": tc.id,
+                                "name": tc.function.name,
+                                "arguments": "",
+                                # Gemini returns a thought signature here and expects it back with the tool call.
+                                "extra_content": getattr(tc, "extra_content", None),
+                            })
+                        if tc.function and tc.function.arguments and function_calls:
+                            function_calls[-1]["arguments"] += tc.function.arguments
+                if delta.content:
+                    wrote = True
+                    yield delta.content
         log.info("LLM call 1: %.0f ms (%s)", (time.perf_counter() - started) * 1000, "tool call" if function_calls else "text" if wrote else "empty")
         if wrote or function_calls:
             break
@@ -120,7 +160,7 @@ async def stream_answer(
     for attempt in range(EMPTY_ANSWER_ATTEMPTS):
         wrote = False
         started = time.perf_counter()
-        response_stream = await client.chat.completions.create(
+        response_stream = _stream(
             model=settings.CHAT_MODEL,
             messages=[{"role": "system", "content": system}] + history,
             temperature=0.7,
@@ -128,14 +168,15 @@ async def stream_answer(
             **extra,
         )
         first_chunk_logged = False
-        async for chunk in response_stream:
-            if not first_chunk_logged:
-                first_chunk_logged = True
-                log.info("LLM call 2: first chunk after %.0f ms", (time.perf_counter() - started) * 1000)
-            delta = chunk.choices[0].delta if chunk.choices else None
-            if delta and delta.content:
-                wrote = True
-                yield delta.content
+        async with aclosing(response_stream):
+            async for chunk in response_stream:
+                if not first_chunk_logged:
+                    first_chunk_logged = True
+                    log.info("LLM call 2: first chunk after %.0f ms", (time.perf_counter() - started) * 1000)
+                delta = chunk.choices[0].delta if chunk.choices else None
+                if delta and delta.content:
+                    wrote = True
+                    yield delta.content
         if wrote:
             break
         log.warning("Gemini sent an empty answer after the search (attempt %d)", attempt + 1)

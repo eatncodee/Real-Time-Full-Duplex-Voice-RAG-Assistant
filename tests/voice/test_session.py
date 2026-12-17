@@ -262,14 +262,17 @@ async def test_a_lost_stt_socket_reconnects_and_resends_the_whole_utterance():
 async def test_a_failed_reconnect_skips_the_turn_and_the_session_keeps_listening():
     # Review finding: a second STT failure used to end the whole session.
     bot = FakeBot()
+    synth = FakeSynthesizer()
     recognizers = Recognizers("a", "b", "hello", broken_writes={0: 10, 1: 0})
-    _, task = await start(bot, recognizers)
+    _, task = await start(bot, recognizers, synthesizer=synth)
 
     await bot.say(SPEECH + SILENCE_1S)
     await bot.wait_for(lambda: bot.states().count("listening") == 2)
     assert not task.done()
     # One skipped turn for the whole sentence, not a retry on every frame of it.
-    assert bot.states() == ["speaking", "listening", "hearing", "processing", "listening"]
+    # One skipped turn, told to the user, for the whole sentence, not a retry on every frame of it.
+    assert bot.states() == ["speaking", "listening", "hearing", "processing", "speaking", "listening"]
+    assert synth.replies[1].texts == ["Sorry, I didn't catch that.", "Could you say it again?"]
     await bot.say(SPEECH + SILENCE_1S)
     await bot.wait_for(lambda: bot.states().count("listening") == 3)
     await stop(task)
@@ -287,11 +290,14 @@ async def test_stt_failing_on_the_last_frame_skips_the_turn_without_waiting_for_
     writes = len(probe.made[0].audio) // FRAME
 
     bot = FakeBot()
+    synth = FakeSynthesizer()
     recognizers = Recognizers("a", "b", "hello", broken_writes={0: writes - 1, 1: 0})
-    _, task = await start(bot, recognizers)
+    _, task = await start(bot, recognizers, synthesizer=synth)
     await bot.say(SPEECH + SILENCE_1S)
     await bot.wait_for(lambda: bot.states().count("listening") == 2, timeout=2)
-    assert bot.states() == ["speaking", "listening", "hearing", "processing", "listening"]
+    # One skipped turn, told to the user, for the whole sentence, not a retry on every frame of it.
+    assert bot.states() == ["speaking", "listening", "hearing", "processing", "speaking", "listening"]
+    assert synth.replies[1].texts == ["Sorry, I didn't catch that.", "Could you say it again?"]
     await bot.say(SPEECH + SILENCE_1S)
     await bot.wait_for(lambda: bot.states().count("listening") == 3)
     await stop(task)
@@ -784,3 +790,218 @@ def test_heard_counts_only_sentences_whose_audio_is_known_to_be_whole():
     assert playback.heard(4799) == "…"
     playback.complete = True
     assert playback.heard(9600) == "One. Two.…"
+
+
+# --- Phase 6: failures are spoken, not silent --------------------------------------------------------------
+
+
+def synth_whose_reply_fails(fail_reply_index, *, reconnect_ok=True, after_chunks=1):
+    """A FakeSynthesizer whose Nth reply dies with TtsError after some audio, and that counts reconnects."""
+    synth = FakeSynthesizer()
+    synth.restarts = 0
+    original_new_reply, original_start = synth.new_reply, synth.start
+
+    def new_reply():
+        reply = original_new_reply()
+        if len(synth.replies) - 1 == fail_reply_index:
+            chunks = reply.chunks
+
+            async def failing():
+                n = 0
+                async for chunk in chunks():
+                    yield chunk
+                    n += 1
+                    if n == after_chunks:
+                        raise TtsError("Cartesia connection was reset")
+
+            reply.chunks = failing
+        return reply
+
+    async def start():
+        synth.restarts += 1
+        if not reconnect_ok:
+            raise TtsError("still down")
+        await original_start()
+
+    synth.new_reply = new_reply
+    synth.start = start
+    return synth
+
+
+async def test_tts_dying_mid_answer_reconnects_apologises_and_keeps_what_was_heard():
+    from app.voice.session import REPLY_FAILED
+
+    bot = FakeBot()
+    synth = synth_whose_reply_fails(1, after_chunks=6)  # "First sentence of the answer." is 5 chunks
+    heard = []
+    _, task = await start(bot, Recognizers("q", "next"), respond=answer_slowly, synthesizer=synth, on_heard=heard.append)
+
+    await bot.say(SPEECH + SILENCE_1S)
+    await bot.wait_for(lambda: bot.states().count("listening") == 2)
+    await bot.say(SPEECH + SILENCE_1S)
+    await bot.wait_for(lambda: bot.states().count("listening") == 3)
+    await stop(task)
+
+    assert synth.restarts == 1
+    assert " ".join(synth.replies[2].texts) == REPLY_FAILED
+    assert heard == ["First sentence of the answer.…"]
+    assert synth.replies[3].texts  # the next question was answered on the new connection
+
+
+async def test_when_tts_cannot_reconnect_the_session_still_listens():
+    bot = FakeBot()
+    synth = synth_whose_reply_fails(1, reconnect_ok=False)
+    _, task = await start(bot, Recognizers("q"), respond=answer_slowly, synthesizer=synth)
+
+    await bot.say(SPEECH + SILENCE_1S)
+    await bot.wait_for(lambda: bot.states().count("listening") == 2)
+    assert not task.done()
+    await stop(task)
+
+    assert synth.restarts == 1
+    assert len(synth.replies) == 2  # no apology attempted without a voice
+
+
+async def test_an_llm_failure_mid_answer_is_apologised_for_without_reconnecting_tts():
+    from app.voice.session import REPLY_FAILED
+
+    async def breaks(_text):
+        yield "Half of an answer here. "
+        raise RuntimeError("LLM stream stalled")
+
+    bot = FakeBot()
+    synth = synth_whose_reply_fails(-1)  # no TTS failure
+    _, task = await start(bot, Recognizers("q"), respond=breaks, synthesizer=synth)
+
+    await bot.say(SPEECH + SILENCE_1S)
+    await bot.wait_for(lambda: bot.states().count("listening") == 2)
+    await stop(task)
+
+    assert synth.restarts == 0
+    assert " ".join(synth.replies[2].texts) == REPLY_FAILED
+
+
+async def test_a_failing_apology_is_not_retried_forever():
+    bot = FakeBot()
+    synth = synth_whose_reply_fails(1, after_chunks=1)
+    original_new_reply = synth.new_reply
+
+    def every_reply_after_the_greeting_fails():
+        reply = original_new_reply()
+        if len(synth.replies) > 1:
+            async def failing():
+                raise TtsError("down")
+                yield
+
+            reply.chunks = failing
+        return reply
+
+    synth.new_reply = every_reply_after_the_greeting_fails
+    _, task = await start(bot, Recognizers("q"), respond=answer_slowly, synthesizer=synth)
+
+    await bot.say(SPEECH + SILENCE_1S)
+    await bot.wait_for(lambda: bot.states().count("listening") == 2)
+    await stop(task)
+
+    assert len(synth.replies) == 3  # the greeting, the failed answer, one failed apology
+
+
+async def test_stt_failure_is_told_to_the_user():
+    from app.voice.session import DIDNT_CATCH
+
+    bot = FakeBot()
+    synth = FakeSynthesizer()
+    recognizers = Recognizers("hello")
+    original = recognizers.__call__
+
+    def failing():
+        recognizer = original()
+        if len(recognizers.made) == 1:
+            async def finalize():
+                raise SttError("boom")
+
+            recognizer.finalize = finalize
+        return recognizer
+
+    _, task = await start(bot, failing, synthesizer=synth)
+    await bot.say(SPEECH + SILENCE_1S)
+    await bot.wait_for(lambda: bot.states().count("listening") == 2)
+    await stop(task)
+
+    assert " ".join(synth.replies[1].texts) == DIDNT_CATCH
+
+
+async def test_each_answered_turn_logs_one_json_summary(caplog):
+    import json
+    import logging
+
+    caplog.set_level(logging.INFO, logger="app.voice.session")
+    bot = FakeBot()
+    _, task = await start(bot, Recognizers("one", "two"))
+    for n in (2, 3):
+        await bot.say(SPEECH + SILENCE_1S)
+        await bot.wait_for(lambda n=n: bot.states().count("listening") == n)
+    await stop(task)
+
+    summaries = [json.loads(r.getMessage().split(" ", 1)[1]) for r in caplog.records if r.getMessage().startswith("turn_summary ")]
+    assert [s["turn"] for s in summaries] == [1, 2]
+    assert {"room", "speech_end_to_transcript_ms", "speech_end_to_first_text_ms", "speech_end_to_first_audio_ms"} <= set(summaries[0])
+
+
+def brain_with(monkeypatch, *answers):
+    """A real Brain over a fake LLM that streams each answer word by word, slowly, like Gemini."""
+    import app.services.streaming as streaming
+    from types import SimpleNamespace as NS
+
+    from app.voice.brain import Brain
+
+    pending = list(answers)
+
+    async def create(**kwargs):
+        words = pending.pop(0).split(" ")
+
+        async def stream():
+            for word in words:
+                await asyncio.sleep(0.05)
+                yield NS(choices=[NS(delta=NS(content=word + " ", tool_calls=None), finish_reason=None)])
+
+        return stream()
+
+    monkeypatch.setattr(streaming.client.chat.completions, "create", create)
+    return Brain()
+
+
+async def test_a_tts_failure_while_the_llm_still_streams_leaves_one_assistant_message_of_what_was_heard(monkeypatch):
+    # Review finding: on_heard ran before the responder stopped, so history got the heard text AND the full answer.
+    long = "First sentence here. " + " ".join(["more words that are never heard."] * 10)
+    brain = brain_with(monkeypatch, long)
+    bot = FakeBot()
+    synth = synth_whose_reply_fails(1, after_chunks=4)  # "First sentence here." is 3 chunks; the 4th is unheard
+    _, task = await start(bot, Recognizers("q"), respond=brain.respond, synthesizer=synth, on_heard=brain.heard)
+
+    await bot.say(SPEECH + SILENCE_1S)
+    await bot.wait_for(lambda: bot.states().count("listening") == 2)
+    await stop(task)
+
+    assert brain.history == [{"role": "user", "content": "q"}, {"role": "assistant", "content": "First sentence here.…"}]
+
+
+async def test_a_reply_that_cannot_start_leaves_the_previous_answer_alone(monkeypatch):
+    # Review finding: new_reply() raising called on_heard("…"), overwriting the last turn's answer.
+    brain = brain_with(monkeypatch, "Paris.")
+    bot = FakeBot()
+    synth = FakeSynthesizer()
+    _, task = await start(bot, Recognizers("one", "two"), respond=brain.respond, synthesizer=synth, on_heard=brain.heard)
+    await bot.say(SPEECH + SILENCE_1S)
+    await bot.wait_for(lambda: bot.states().count("listening") == 2)
+
+    def broken():
+        raise TtsError("new_reply() before start()")
+
+    synth.new_reply = broken
+    await bot.say(SPEECH + SILENCE_1S)
+    await bot.wait_for(lambda: bot.states().count("processing") == 2)
+    await asyncio.sleep(0.2)
+    await stop(task)
+
+    assert brain.history == [{"role": "user", "content": "one"}, {"role": "assistant", "content": "Paris. "}]

@@ -366,3 +366,42 @@ Not checked: barge-in with real laptop speakers and browser echo cancellation. A
 6. **A player exception during the interrupt** is logged instead of "Task exception was never retrieved".
 
 **Live after the fixes:** 2 more PASSes. Bot audio stopped 558 ms and 801 ms after the user started talking. Across all runs: **529–801 ms**.
+
+## 2026-12-18 — Phase 6: hardening
+
+**LLM time limits.** The OpenAI client waits up to 600 s by default, so a hung Gemini call meant ten minutes of silence. Now `_stream` fails after 10 s with no first chunk, or a 10 s stall between chunks. Before any text, that becomes the brain's apology; after some text, the session apologises.
+
+A test caught a real leak while adding this: on barge-in, the abandoned generators left Gemini's HTTP stream open until garbage collection. `aclosing` now runs through every layer, and `test_the_http_stream_is_closed_when_the_reply_is_dropped_early` guards it.
+
+**Spoken failures:**
+- An STT failure says "didn't catch that".
+- A reply failure keeps the heard text in history, reconnects Cartesia once if it was the cause, and says `REPLY_FAILED`.
+- A failed apology isn't retried.
+- Tests cover each one, and the mutation check now has 14 mutations: **14/14 caught**.
+
+**Live Cartesia drop** (`livekit_tts_drop_check.py`, the socket aborted 1 s into a long answer). First run: PASS but slow.
+- The SDK logged "closed unexpectedly" at once, but our reply waited out the 5 s chunk timeout. Cartesia had already sent ~6 s of answer audio, so the user heard that, then ~5 s of silence, then the apology. The apology was queued 10.9–11.2 s after the cut.
+- Fix: a reply now watches the socket's `wait_closed()`, drains the audio already received, and fails at once.
+- After the fix: the apology was queued 6.2–6.3 s after the cut (the received audio finishing). **The silence between the cut answer's last audio and the apology is 670 ms** (reconnect ~170 ms plus TTS first audio). The next question was answered on the new connection: PASS.
+- Test: `test_a_dropped_connection_fails_the_reply_at_once_after_the_audio_already_received`, with the fake server aborting TCP. It fails on the old code.
+
+**Cleanup** (`livekit_cleanup_check.py 5`): 5 sessions at once each played the greeting, then the users left. `/voice/status` went from `{sessions: 0, tasks: 3}` to `{sessions: 0, tasks: 3}`. There were 5 "Bot left room" log lines and no participants left in LiveKit: PASS.
+
+**Per-turn summary line:** for example `turn_summary {"room": "voice-…", "turn": 1, "speech_end_to_transcript_ms": 105, "speech_end_to_first_text_ms": 107, "speech_end_to_first_audio_ms": 236, "failed": "TtsError"}`.
+
+**Independent review.** It found 3 real bugs, all reproduced with fakes and now fixed with tests that fail on the old code:
+1. **TTS failing while Gemini was still streaming left two assistant messages.** History got the heard text *and* the full unheard answer, because `on_heard` ran before the responder stopped. Fix: call `on_heard` after the feeder is cancelled, the same order as barge-in. The test uses the real `Brain`; the old ones passed `heard.append`, which hid the ordering.
+2. **`new_reply()` raising overwrote the previous answer with "…"** (for example after a failed reconnect). Fix: `on_heard` only runs if the responder started.
+3. **The lost-socket error was held up by a reconnect.** After the socket was lost, `reply.cancel()` made the SDK reconnect just to send the cancel. That takes up to 10 s when the network is really down. Fix: skip the cancel on a lost socket.
+4. **Smaller:** the LLM first-chunk limit could add up to 20 s (headers and first chunk each got 10 s). It's now one deadline.
+
+**Live after the fixes:** 3 more PASSes. The silence before the apology was **10 ms, 10 ms and 2540 ms**. The reply fails as soon as the received audio has been consumed, so the apology is synthesised while ~2 s of it is still queued. The 2540 ms run's cause wasn't measured; most likely a slow reconnect (DNS). Earlier run: 670 ms.
+
+Left as is (from the review, minor):
+- The REPLY_FAILED or DIDNT_CATCH apology can be recorded as the turn's `first_audio` metric.
+- The DIDNT_CATCH apology sends a `metrics` event for the previous turn.
+- A Cartesia socket that drops *between* replies costs the next question (it was costed before too, only more slowly).
+
+Not done: persisting history in Mongo (plan item 5, optional). History lives only as long as the session.
+
+`uv run pytest` → 141 passed (3 runs).

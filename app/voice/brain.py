@@ -6,6 +6,7 @@ Each VoiceSession has its own Brain, so history lives with the session, not in a
 
 import logging
 from collections.abc import AsyncIterator
+from contextlib import aclosing
 
 from app.services.streaming import SYSTEM_INSTRUCTION, stream_answer
 from app.voice.events import Fallback, Searching
@@ -49,10 +50,13 @@ class Brain:
         finished = False
         try:
             try:
-                async for event in stream_answer(self.history, system=VOICE_SYSTEM, reasoning_effort=self.reasoning_effort):
-                    if isinstance(event, str):
-                        said += event
-                    yield event
+                answer = stream_answer(self.history, system=VOICE_SYSTEM, reasoning_effort=self.reasoning_effort)
+                # aclosing: when the reply is dropped (barge-in) the LLM request must stop now, not at GC.
+                async with aclosing(answer):
+                    async for event in answer:
+                        if isinstance(event, str):
+                            said += event
+                        yield event
             except Exception:  # noqa: BLE001 - quota (429), network or API errors: say so instead of going silent
                 log.exception("The LLM failed")
                 if said:

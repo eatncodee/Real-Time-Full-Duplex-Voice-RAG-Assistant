@@ -14,6 +14,7 @@ line is spoken then if nothing has been said yet). The route plugs in Brain.resp
 """
 
 import asyncio
+import json
 import logging
 import random
 import time
@@ -34,6 +35,9 @@ from app.voice.vad.silero import SileroVad, VadEventType
 log = logging.getLogger(__name__)
 
 GREETING = "Hi! Ask me anything, including about your documents."
+# Spoken instead of silence when a part of the pipeline fails (Phase 6).
+DIDNT_CATCH = "Sorry, I didn't catch that. Could you say it again?"
+REPLY_FAILED = "Sorry, something went wrong while I was answering. Could you ask that again?"
 PREROLL_MS = 300
 # Barge-in: voiced speech needed to interrupt, at a stricter VAD threshold, so coughs, clicks and leftover echo
 # don't. The carry must cover PREROLL_MS before the speech plus the BARGE_IN_MS of it, with room to spare.
@@ -98,6 +102,7 @@ class VoiceSession:
         self._recognizer: SpeechRecognizer | None = None
         self._speech_end = 0.0
         self._reconnected = False
+        self._turn_metrics: dict = {}
         self.turns = 0
 
     async def run(self) -> None:
@@ -107,15 +112,19 @@ class VoiceSession:
             while True:
                 text = await self._listen(carry)
                 carry = None
+                if text is None:
+                    carry = await self._speak(_once(DIDNT_CATCH), apology=True)
+                    continue
                 if not text:
                     continue
                 carry = await self._speak(self._respond(text), record_heard=True)
+                self._log_turn()
         finally:
             self._bot.on_audio = None
             await self._discard_recognizers()
 
-    async def _listen(self, carry: list[bytes] | None = None) -> str:
-        """Waits for the next utterance. `carry` is the audio that interrupted the bot, so it is heard first,
+    async def _listen(self, carry: list[bytes] | None = None) -> str | None:
+        """Waits for the next utterance; None if speech-to-text failed (the user is told). `carry` is the audio that interrupted the bot, so it is heard first,
         followed by what arrived since; without it, audio left over from the bot's turn is dropped."""
         self._vad.reset()
         since = []
@@ -161,7 +170,7 @@ class VoiceSession:
             if self._next_recognizer is None:
                 self._prepare_recognizer()
             await self._bot.send("state", {"state": "processing"})
-            return ""
+            return None
         finally:
             self._bot.on_audio = None
 
@@ -172,13 +181,15 @@ class VoiceSession:
         try:
             transcript = await recognizer.finalize()
         except SttError:
-            log.exception("Speech-to-text failed in %s; listening again", self._bot.room_name)
-            return ""
+            log.exception("Speech-to-text failed in %s; asking the user to repeat", self._bot.room_name)
+            return None
         self.turns += 1
         self._speech_end = speech_end
+        self._turn_metrics = {}
         stt_ms = (time.perf_counter() - speech_end) * 1000
         log.info("turn %d in %s: transcript %.0f ms after end of speech: %r", self.turns, self._bot.room_name, stt_ms, transcript.text)
         await self._bot.send("user-transcription", {"text": transcript.text, "language": transcript.language})
+        self._turn_metrics["speech_end_to_transcript_ms"] = round(stt_ms)
         await self._bot.send("metrics", {"turn": self.turns, "speech_end_to_transcript_ms": round(stt_ms)})
         return transcript.text.strip()
 
@@ -202,8 +213,16 @@ class VoiceSession:
             for frame in utterance:
                 await self._recognizer.write(frame)
 
-    async def _speak(self, deltas: AsyncIterator[str | Searching], *, record_heard: bool = False) -> list[bytes] | None:
-        """Speaks a reply. Returns the audio that interrupted it on barge-in, else None."""
+    async def _speak(
+        self, deltas: AsyncIterator[str | Searching], *, record_heard: bool = False, apology: bool = False
+    ) -> list[bytes] | None:
+        """Speaks a reply. Returns the audio that interrupted it on barge-in, else None.
+
+        If the reply fails (TTS or the responder), history keeps what was heard, Cartesia is reconnected if it
+        was the cause, and REPLY_FAILED is spoken. An apology that fails itself is only logged.
+        """
+        failure: Exception | None = None
+        failed_at: int | None = None
         reply = feeder = player = watcher = None
         stop = asyncio.Event()
         playback = _Playback()
@@ -223,6 +242,7 @@ class VoiceSession:
                 await player
             elif watcher and watcher.done():
                 interrupted = True
+                self._turn_metrics["interrupted"] = True
                 if not player.done():
                     await self._interrupt(reply, feeder, player, stop, playback, record_heard)
                     return list(carry)
@@ -232,8 +252,11 @@ class VoiceSession:
                 return list(carry)
             player.result()
             playback.finished = True
-        except Exception:  # noqa: BLE001 - TTS or the responder failing ends one reply, not the conversation
-            log.exception("Reply failed in %s; listening again", self._bot.room_name)
+        except Exception as exc:  # noqa: BLE001 - TTS or the responder failing ends one reply, not the conversation
+            log.exception("Reply failed in %s", self._bot.room_name)
+            failure = exc
+            self._turn_metrics["failed"] = type(exc).__name__
+            failed_at = playback.bytes - self._bot.queued_ms * BOT_BYTES_PER_MS
         finally:
             if not interrupted:
                 self._bot.on_audio = None
@@ -248,7 +271,25 @@ class VoiceSession:
                 await asyncio.gather(player, return_exceptions=True)
             if reply and not playback.finished:
                 await reply.cancel()
-        return None
+        # Only after the feeder is cancelled: the responder records its own text when it stops, and `heard` must
+        # replace that. If the responder never started (new_reply failed), there is nothing of this turn to amend.
+        if failed_at is not None and record_heard and self._on_heard and feeder:
+            self._on_heard(playback.heard(failed_at))
+        if failure is None or apology:
+            return None
+        if isinstance(failure, TtsError) and not await self._reconnect_tts():
+            return None
+        return await self._speak(_once(REPLY_FAILED), apology=True)
+
+    async def _reconnect_tts(self) -> bool:
+        try:
+            await self._synthesizer.close()
+            await self._synthesizer.start()
+        except Exception:  # noqa: BLE001 - nothing more to try; the next reply will fail and say so in the log
+            log.exception("Could not reconnect text-to-speech in %s", self._bot.room_name)
+            return False
+        log.info("Text-to-speech reconnected in %s", self._bot.room_name)
+        return True
 
     async def _play(self, reply: Reply, feeder: asyncio.Task, stop: asyncio.Event, playback: "_Playback") -> None:
         first_audio = True
@@ -364,8 +405,13 @@ class VoiceSession:
         if not self.turns:
             return
         ms = (time.perf_counter() - self._speech_end) * 1000
+        self._turn_metrics.setdefault(name, round(ms))
         log.info("turn %d in %s: %s %.0f", self.turns, self._bot.room_name, name, ms)
         await self._bot.send("metrics", {"turn": self.turns, name: round(ms)})
+
+    def _log_turn(self) -> None:
+        """One JSON line per answered turn, for grepping and aggregating latency (ms since end of speech)."""
+        log.info("turn_summary %s", json.dumps({"room": self._bot.room_name, "turn": self.turns, **self._turn_metrics}))
 
     def _prepare_recognizer(self) -> None:
         async def open_one() -> SpeechRecognizer:

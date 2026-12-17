@@ -160,3 +160,10 @@ async def test_cancelling_a_running_session_closes_its_stt_sockets_before_the_bo
     assert order == ["stt", "bot"]
     leftovers = [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]
     assert leftovers == []
+
+
+def test_status_reports_live_sessions(client, monkeypatch):
+    monkeypatch.setattr(livekit_voice, "_sessions", {"room-a": object(), "room-b": object()})
+    body = client.get("/voice/status").json()
+    assert body["sessions"] == 2
+    assert body["tasks"] >= 1
