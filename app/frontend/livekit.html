@@ -55,6 +55,21 @@
     logEl.scrollTop = logEl.scrollHeight;
   }
 
+  // Remembered in this browser only, so the code is asked for once.
+  const CODE_KEY = "voice-invite-code";
+  function inviteCode() {
+    let code = null;
+    try { code = localStorage.getItem(CODE_KEY); } catch {}
+    if (!code) code = (prompt("Invite code:") || "").trim();
+    return code;
+  }
+  function rememberInviteCode(code) {
+    try { localStorage.setItem(CODE_KEY, code); } catch {}
+  }
+  function forgetInviteCode() {
+    try { localStorage.removeItem(CODE_KEY); } catch {}
+  }
+
   function setState(state) {
     stateEl.textContent = state;
     stateEl.dataset.state = state;
@@ -64,8 +79,18 @@
     startBtn.disabled = true;
     setState("connecting");
     try {
-      const res = await fetch("/voice/session", { method: "POST" });
+      const code = inviteCode();
+      if (!code) throw new Error("an invite code is needed to start");
+      let res;
+      try {
+        res = await fetch("/voice/session", { method: "POST", headers: { "X-Invite-Code": code } });
+      } catch (err) {
+        forgetInviteCode();  // e.g. a character a header can't carry
+        throw err;
+      }
+      if (res.status === 401) forgetInviteCode();  // asked for again on the next Start
       if (!res.ok) throw new Error(`${res.status} ${(await res.json()).detail}`);
+      rememberInviteCode(code);  // only a code that worked is kept
       const { url, token, room: roomName } = await res.json();
 
       room = new Room();

@@ -38,6 +38,14 @@ GREETING = "Hi! Ask me anything, including about your documents."
 # Spoken instead of silence when a part of the pipeline fails (Phase 6).
 DIDNT_CATCH = "Sorry, I didn't catch that. Could you say it again?"
 REPLY_FAILED = "Sorry, something went wrong while I was answering. Could you ask that again?"
+GOODBYE = "We've reached the time limit for this session. Thanks for talking with me. Goodbye!"
+# A turn in progress at the time limit may finish, but only this much longer: noise, music or a stuck VAD can
+# hold "speaking" forever while STT keeps billing.
+TIME_LIMIT_GRACE_S = 60
+
+
+class _TimeUp(Exception):
+    """The session's time limit passed while nobody was speaking."""
 PREROLL_MS = 300
 # Barge-in: voiced speech needed to interrupt, at a stricter VAD threshold, so coughs, clicks and leftover echo
 # don't. The carry must cover PREROLL_MS before the speech plus the BARGE_IN_MS of it, with room to spare.
@@ -87,6 +95,8 @@ class VoiceSession:
         greeting: str = GREETING,
         on_heard: Callable[[str], None] | None = None,
         barge_in: bool = True,
+        meter=None,
+        max_duration_s: float | None = None,
     ):
         self._bot = bot
         self._synthesizer = synthesizer
@@ -96,6 +106,9 @@ class VoiceSession:
         self._barge_vad = SileroVad(threshold=BARGE_IN_THRESHOLD)
         self._on_heard = on_heard
         self._barge_in = barge_in
+        self._meter = meter
+        # Checked between turns and while waiting for speech: a turn in progress is never cut off.
+        self._ends_at = time.monotonic() + max_duration_s if max_duration_s is not None else None
         self._greeting = greeting
         self._mic: asyncio.Queue[bytes] = asyncio.Queue()
         self._next_recognizer: asyncio.Task[SpeechRecognizer] | None = None
@@ -111,7 +124,14 @@ class VoiceSession:
             self._prepare_recognizer()
             carry = await self._speak(_once(self._greeting))
             while True:
-                text = await self._listen(carry)
+                try:
+                    if self._time_left() == 0 and not carry:  # carry: the user just started a turn by barging in
+                        raise _TimeUp
+                    text = await self._listen(carry)
+                except _TimeUp:
+                    log.info("Session %s reached its time limit", self._bot.room_name)
+                    await self._speak(_once(GOODBYE), apology=True)
+                    return
                 carry = None
                 if text is None:
                     carry = await self._speak(_once(DIDNT_CATCH), apology=True)
@@ -147,7 +167,15 @@ class VoiceSession:
         self._reconnected = False
         try:
             while True:
-                pcm = await self._mic.get()
+                if self._ends_at is not None:
+                    # Waiting for speech: up to the limit. Mid-utterance: up to the limit plus the grace.
+                    grace = TIME_LIMIT_GRACE_S if self._recognizer is not None else 0
+                    try:
+                        pcm = await asyncio.wait_for(self._mic.get(), self._time_left(grace))
+                    except TimeoutError:
+                        raise _TimeUp from None
+                else:
+                    pcm = await self._mic.get()
                 events = self._vad.process(pcm)
                 if self._recognizer is None:
                     preroll.append(pcm)
@@ -222,6 +250,7 @@ class VoiceSession:
         utterance.append(pcm)
         try:
             await self._recognizer.write(pcm)
+            self._count("stt_seconds", len(pcm) / (MIC_SAMPLE_RATE * 2))
         except SttError:
             # The socket opened ahead of time can be gone by the time the user speaks. Reconnect once per
             # utterance and resend it; a second failure skips the turn (_listen).
@@ -235,6 +264,7 @@ class VoiceSession:
             await self._recognizer.start()
             for frame in utterance:
                 await self._recognizer.write(frame)
+            self._count("stt_seconds", sum(map(len, utterance)) / (MIC_SAMPLE_RATE * 2))  # resent: billed again
 
     async def _speak(
         self, deltas: AsyncIterator[str | Searching], *, record_heard: bool = False, apology: bool = False
@@ -419,6 +449,7 @@ class VoiceSession:
         if not spoken:
             return False
         segment = await reply.push(spoken)
+        self._count(f"tts_chars:{getattr(self._synthesizer, 'name', None) or 'unknown'}", len(spoken))
         playback.texts[segment] = spoken
         await self._bot.send("bot-transcription", {"text": spoken})
         return True
@@ -433,8 +464,22 @@ class VoiceSession:
         await self._bot.send("metrics", {"turn": self.turns, name: round(ms)})
 
     def _log_turn(self) -> None:
-        """One JSON line per answered turn, for grepping and aggregating latency (ms since end of speech)."""
-        log.info("turn_summary %s", json.dumps({"room": self._bot.room_name, "turn": self.turns, **self._turn_metrics}))
+        """One JSON line per answered turn, for grepping and aggregating latency (ms since end of speech) and
+        usage (units since the last turn, and their cost). Usage is written to the store here, once a turn."""
+        usage = self._meter.flush() if self._meter else {}
+        log.info(
+            "turn_summary %s",
+            json.dumps({"room": self._bot.room_name, "turn": self.turns, **self._turn_metrics, **({"usage": usage} if usage else {})}),
+        )
+
+    def _count(self, kind: str, units: float) -> None:
+        if self._meter:
+            self._meter.add(kind, units)
+
+    def _time_left(self, grace: float = 0) -> float | None:
+        if self._ends_at is None:
+            return None
+        return max(0.0, self._ends_at + grace - time.monotonic())
 
     def _prepare_recognizer(self) -> None:
         async def open_one() -> SpeechRecognizer:

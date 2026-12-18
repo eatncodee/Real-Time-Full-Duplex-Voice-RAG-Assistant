@@ -67,7 +67,7 @@ def close_enough(query: str, said: str) -> bool:
     return bool(words) and len(words & _content_words(said)) / len(words) >= REUSE_MIN_OVERLAP
 
 
-async def _stream(**request) -> AsyncIterator:
+async def _stream(meter=None, **request) -> AsyncIterator:
     """client.chat.completions.create(stream=True) with a timeout on the first chunk and between chunks.
 
     Closes the HTTP response however it ends, including when the caller stops early (barge-in), so the
@@ -75,6 +75,9 @@ async def _stream(**request) -> AsyncIterator:
     """
     response = None
     first = True
+    usage = None
+    if meter is not None:
+        request["stream_options"] = {"include_usage": True}
     loop = asyncio.get_running_loop()
     first_deadline = loop.time() + FIRST_CHUNK_TIMEOUT_S  # one limit across the request and the first chunk
     try:
@@ -87,6 +90,8 @@ async def _stream(**request) -> AsyncIterator:
             except StopAsyncIteration:
                 return
             first = False
+            # Gemini sends the running totals on every chunk, so the last one seen is the call's usage.
+            usage = getattr(chunk, "usage", None) or usage
             yield chunk
     except TimeoutError:
         raise LlmTimeout(f"no first LLM chunk within {FIRST_CHUNK_TIMEOUT_S:.0f} s" if first else f"LLM stream stalled for {STALL_TIMEOUT_S:.0f} s") from None
@@ -94,6 +99,24 @@ async def _stream(**request) -> AsyncIterator:
         close = getattr(response, "close", None)
         if close:
             await close()
+        if meter is not None and response is not None:  # create() failing (e.g. 429) bills nothing
+            _count_llm(meter, usage, request["messages"])
+
+
+def _count_llm(meter, usage, messages: list) -> None:
+    if usage is not None:
+        meter.add("llm_input_tokens", usage.prompt_tokens or 0)
+        meter.add("llm_output_tokens", usage.completion_tokens or 0)
+    else:
+        # Stopped before the first chunk (barge-in, timeout): the prompt was still sent. ~4 characters a token.
+        meter.add("llm_input_tokens", sum(len(str(m.get("content") or "")) for m in messages) / 4)
+
+
+def _counted_search(query: str, meter) -> str:
+    """search_documents, counting its embedding (~4 characters a token). Runs in a worker thread."""
+    if meter is not None:
+        meter.add("embedding_tokens", max(1, len(query) / 4))
+    return search_documents(query)
 
 
 async def stream_answer(
@@ -102,6 +125,7 @@ async def stream_answer(
     system: str = SYSTEM_INSTRUCTION,
     reasoning_effort: str | None = None,
     head_start: str | None = None,
+    meter=None,
 ) -> AsyncIterator[str | Searching]:
     """Streams the answer to the conversation in `history` as text deltas.
 
@@ -114,9 +138,9 @@ async def stream_answer(
     """
     extra = {"reasoning_effort": reasoning_effort} if reasoning_effort else {}
     function_calls = []
-    early = asyncio.create_task(asyncio.to_thread(search_documents, head_start)) if head_start else None
+    early = asyncio.create_task(asyncio.to_thread(_counted_search, head_start, meter)) if head_start else None
     try:
-        async with aclosing(_answer(history, system, extra, function_calls, early, head_start)) as answer:
+        async with aclosing(_answer(history, system, extra, function_calls, early, head_start, meter)) as answer:
             async for event in answer:
                 yield event
     finally:
@@ -126,23 +150,24 @@ async def stream_answer(
             await asyncio.gather(early, return_exceptions=True)
 
 
-async def _search(query: str, early: asyncio.Task | None, head_start: str | None) -> tuple[str, bool]:
+async def _search(query: str, early: asyncio.Task | None, head_start: str | None, meter=None) -> tuple[str, bool]:
     """The results for `query`, and whether they came from the head start."""
     if early and close_enough(query, head_start):
         try:
             return await early, True
         except Exception:  # noqa: BLE001 - fall back to searching the query itself
             log.warning("head-start search failed; searching %r", query, exc_info=True)
-    return await asyncio.to_thread(search_documents, query), False
+    return await asyncio.to_thread(_counted_search, query, meter), False
 
 
-async def _answer(history, system, extra, function_calls, early, head_start) -> AsyncIterator[str | Searching]:
+async def _answer(history, system, extra, function_calls, early, head_start, meter) -> AsyncIterator[str | Searching]:
     # Gemini now and then streams nothing but a "stop" (docs/progress.md, Phase 4). Ask once more when a call
     # produced neither text nor a tool call; with nothing yielded yet, the retry can't repeat any text.
     for attempt in range(EMPTY_ANSWER_ATTEMPTS):
         wrote = False
         started = time.perf_counter()
         response = _stream(
+            meter,
             model=settings.CHAT_MODEL,
             messages=[{"role": "system", "content": system}] + history,
             tools=[search_tool],
@@ -187,7 +212,7 @@ async def _answer(history, system, extra, function_calls, early, head_start) -> 
     queries = [(json.loads(fc["arguments"]) if fc["arguments"] else {}).get("query", "") for fc in function_calls]
     yield Searching(queries)
     started = time.perf_counter()
-    searched = await asyncio.gather(*(_search(q, early, head_start) for q in queries))
+    searched = await asyncio.gather(*(_search(q, early, head_start, meter) for q in queries))
     results = [r for r, _ in searched]
     reused = sum(1 for _, from_head_start in searched if from_head_start)
     log.info("search: %.0f ms for %d queries (%d from the head start)", (time.perf_counter() - started) * 1000, len(queries), reused)
@@ -211,6 +236,7 @@ async def _answer(history, system, extra, function_calls, early, head_start) -> 
         wrote = False
         started = time.perf_counter()
         response_stream = _stream(
+            meter,
             model=settings.CHAT_MODEL,
             messages=[{"role": "system", "content": system}] + history,
             temperature=0.7,

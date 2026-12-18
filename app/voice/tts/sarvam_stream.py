@@ -19,6 +19,7 @@ from collections.abc import AsyncIterator
 from urllib.parse import urlencode
 
 import websockets
+from websockets.protocol import State
 
 from app.voice.tts.base import SAMPLE_RATE, AudioChunk, TtsError
 
@@ -70,6 +71,9 @@ class SarvamStreamingSynthesizer:
     async def _socket(self):
         """The open socket, connecting (and configuring) a new one if there is none."""
         async with self._connecting:
+            if self._ws is not None and self._ws.state is not State.OPEN:
+                # Closed while idle (by Sarvam or the network): reconnect instead of failing the next reply.
+                await self._drop(self._ws)
             if self._ws is None:
                 started = time.perf_counter()
                 try:
@@ -163,6 +167,7 @@ class SarvamReply:
 
     async def chunks(self) -> AsyncIterator[AudioChunk]:
         cancelled = asyncio.create_task(self._cancelled.wait())
+        receive = new_input = waiting = None
         try:
             while True:
                 if self._ended and not self._awaiting:
@@ -198,6 +203,9 @@ class SarvamReply:
                 except websockets.WebSocketException as exc:
                     await self._synth._drop(self._ws)
                     raise TtsError(f"Sarvam TTS connection lost: {exc}") from exc
+                except (ValueError, TypeError) as exc:  # a binary or non-JSON frame
+                    await self._synth._drop(self._ws)
+                    raise TtsError(f"Sarvam TTS sent an unreadable message: {exc}") from exc
                 kind, data = message.get("type"), message.get("data") or {}
                 if kind == "audio" and self._awaiting:
                     yield AudioChunk(pcm=base64.b64decode(data.get("audio", "")), segment=self._awaiting[0])
@@ -207,7 +215,11 @@ class SarvamReply:
                     await self._synth._drop(self._ws)
                     raise TtsError(f"Sarvam TTS error: {data.get('message') or data}")
         finally:
-            cancelled.cancel()
+            # Also when this generator is cancelled inside asyncio.wait: leave no task behind.
+            leftovers = [t for t in (cancelled, receive, new_input, waiting) if t is not None]
+            for task in leftovers:
+                task.cancel()
+            await asyncio.gather(*leftovers, return_exceptions=True)
             if not self._finished and not self._cancelled.is_set():
                 # The consumer stopped or this failed: drop the socket so stray audio can't reach the next reply.
                 await self.cancel()

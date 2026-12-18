@@ -15,7 +15,7 @@ class FakeSarvamTts:
     text sent before it, then a `final` event, the way the live API answers (docs/progress.md)."""
 
     def __init__(self, mode="normal", word_delay_s=0.0):
-        self.mode = mode  # "normal" | "silent" | "error" | "drop-after-first-word"
+        self.mode = mode  # "normal" | "silent" | "error" | "binary" | "drop-after-first-word"
         self.word_delay_s = word_delay_s
         self.messages: list[dict] = []
         self.connections = 0
@@ -35,6 +35,9 @@ class FakeSarvamTts:
             elif kind == "flush":
                 text, pending = pending, ""
                 if self.mode == "silent":
+                    continue
+                if self.mode == "binary":
+                    await ws.send(b"\x00\x01")
                     continue
                 if self.mode == "error":
                     await ws.send(json.dumps({"type": "error", "data": {"message": "Insufficient credits"}}))
@@ -203,3 +206,40 @@ async def test_a_missing_key_or_unreachable_server_is_a_tts_error():
     with pytest.raises(TtsError, match="Could not connect"):
         await synth.start()
     await synth.close()
+
+
+async def test_a_socket_closed_while_idle_is_reconnected_for_the_next_reply(sarvam_tts):
+    # Review finding: the next reply failed on the dead socket instead of reconnecting.
+    fake, synth = await sarvam_tts()
+    await synth._ws.close()  # like Sarvam or the network closing an idle socket
+    reply = synth.new_reply()
+    consumer = asyncio.create_task(collect(reply))
+    await reply.push("Hello.")
+    await reply.end()
+    assert await asyncio.wait_for(consumer, 2) == [(0, b"Hello.")]
+    assert fake.connections == 2
+
+
+async def test_an_unreadable_message_is_a_tts_error(sarvam_tts):
+    fake, synth = await sarvam_tts()
+    fake.mode = "binary"
+    reply = synth.new_reply()
+    consumer = asyncio.create_task(collect(reply))
+    await reply.push("Hello.")
+    with pytest.raises(TtsError, match="unreadable"):
+        await asyncio.wait_for(consumer, 2)
+
+
+async def test_cancelling_the_consumer_leaves_no_task_behind(sarvam_tts):
+    _, synth = await sarvam_tts("silent")
+    reply = synth.new_reply()
+    consumer = asyncio.create_task(collect(reply))
+    await reply.push("Hello.")
+    await asyncio.sleep(0.05)
+    before = {t for t in asyncio.all_tasks() if t is not consumer}
+    consumer.cancel()
+    await asyncio.gather(consumer, return_exceptions=True)
+    await asyncio.sleep(0)
+    leftovers = {t for t in asyncio.all_tasks() if not t.done()} - before - {asyncio.current_task()}
+    assert not [t for t in leftovers if "chunks" in repr(t) or "recv" in repr(t) or "wait" in repr(t)]
+    assert all(t.done() or t in before for t in asyncio.all_tasks() if t is not asyncio.current_task())

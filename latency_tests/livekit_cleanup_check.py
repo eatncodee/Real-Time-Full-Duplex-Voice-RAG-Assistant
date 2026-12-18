@@ -10,6 +10,7 @@ Run:                    uv run python latency_tests/livekit_cleanup_check.py [N]
 
 import asyncio
 import json
+import os
 import sys
 import urllib.request
 from pathlib import Path
@@ -20,18 +21,22 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app.config import settings  # noqa: E402
 
 API = "http://localhost:8000"
+# POST /voice/session needs an invite code (INVITE_CODES in the server's .env), and allows one session at a
+# time per code: VOICE_INVITE_CODES="code1,code2,…" gives each simulated user its own.
+CODES = (os.environ.get("VOICE_INVITE_CODES") or os.environ.get("VOICE_INVITE_CODE", "")).split(",")
 
 
 def get(path: str) -> dict:
     return json.loads(urllib.request.urlopen(f"{API}{path}", timeout=30).read())
 
 
-def post(path: str) -> dict:
-    return json.loads(urllib.request.urlopen(urllib.request.Request(f"{API}{path}", method="POST"), timeout=60).read())
+def post(path: str, code: str) -> dict:
+    request = urllib.request.Request(f"{API}{path}", method="POST", headers={"X-Invite-Code": code})
+    return json.loads(urllib.request.urlopen(request, timeout=60).read())
 
 
 async def user(n: int) -> str:
-    session = await asyncio.to_thread(post, "/voice/session")
+    session = await asyncio.to_thread(post, "/voice/session", CODES[n % len(CODES)])
     room = rtc.Room()
     listening = asyncio.Event()
 

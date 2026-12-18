@@ -442,3 +442,62 @@ Also from the review:
 - A lesson that pointed at the deleted old-route test was reworded.
 
 `uv run pytest` → 149 passed (3 runs). Lint (`ruff --select F`): 10 findings, all in files this phase didn't touch.
+
+## 2026-12-18 — Phase 8: backup voice, access control, limits, cost tracking
+
+Why: Cartesia's credits ran out mid-testing (HTTP 402), and the bot could only apologise. Also, anyone who could reach `POST /voice/session` could spend every provider's credit.
+
+**Backup voice: Sarvam Bulbul v3** (your choice; same key as STT, speaks Hindi).
+- Live protocol probe: raw 24 kHz PCM, connect 285 ms, first audio 342 ms, exactly one `final` event per flush. That last point is what ties audio to sentences.
+- `FallbackSynthesizer`: Cartesia first, Sarvam if Cartesia can't connect. After a failed reply, the other provider is tried first.
+- Tests:
+  - 10 against a fake Sarvam TTS server: segments, empty text, a cancel leaving no stale audio, errors, timeouts, drop and reconnect, keep-alive ping.
+  - 5 for the fallback order.
+  - Four deliberate breaks, each caught by a test: the cancel keeping its socket, every chunk tagged segment 0, empty text sent, and no switch after a failed reply.
+- Live, with Cartesia still returning 402: 2 sessions spoken entirely by Sarvam, covering the greeting, the filler, an apology and a full answer. PASS.
+
+**Access and limits** (your choices: invite codes, SQLite, block new sessions at the cap).
+- Live:
+  - no code → 401
+  - a wrong code → 401
+  - the same code while its session runs → 429
+  - after a restart with a cap below the day's spend → 429 "daily spending limit"
+  - spending persisted across the restart
+- Tests:
+  - closed access when no codes are set
+  - 401 before any setup detail leaks
+  - an IP blocked after 10 wrong codes, even for a right one
+  - the day limit and the spending cap
+  - two simultaneous requests with one code → exactly one 200. The room is reserved before the first await; without that, both requests pass.
+  - the time limit: an idle session says goodbye; a turn in progress is answered in full first
+
+**Cost tracking.**
+- Gemini's OpenAI-compatible stream returns usage with `stream_options.include_usage`, as a running total on every chunk (checked live), so the last one is used. A side-by-side live call showed no added latency: first chunk 5.3 s without it, 4.5 s with it. Gemini was slow that hour either way.
+- One live session recorded: 10.9 s STT, 126 Sarvam characters, 36 embedding tokens, 235 LLM input tokens (estimated: Gemini timed out before its first chunk), 1.06 LiveKit participant-minutes. `scripts/usage_report.py` printed it per invitee and per kind.
+
+**Found on the way: tests were calling Gemini.**
+- Since the head-start search, every `Brain` test without its own fake search sent a real embedding request. That made the suite slow and sometimes hung it, because this machine's DNS stalls.
+- `tests/conftest.py` now refuses any non-local network lookup and fails the test at teardown, even when the code under test swallows the error, as the head-start search does by design.
+- Shown to fail: 3 errors with the default fake search removed. The suite now runs in ~37 s on a loaded machine (it was 66–74 s).
+
+**Independent review.** Fixed, each with a test:
+1. **A failure after connecting** (e.g. a SQLite error) left the invite code locked out and the room counted against `MAX_SESSIONS` until a restart, with the LiveKit room and TTS sockets still open. Everything from the reservation until the session task exists now releases and closes on failure.
+2. **A Sarvam socket closed while idle** made the next reply fail instead of reconnecting. `_socket()` now reconnects a socket that is no longer open.
+3. **Speech that never ends** (music or noise holding the VAD in "speaking") kept a session and its paid STT going past the time limit. A turn in progress now gets `TIME_LIMIT_GRACE_S` (60 s) past the limit, then the goodbye.
+4. **The test "the time limit never cuts off a turn"** fed audio instantly, so the limit never fell mid-speech. It now feeds 20 ms frames in real time, with the limit inside the speech.
+
+Smaller fixes:
+- A barge-in after the deadline is answered before the goodbye.
+- A cancelled Sarvam reply leaves no stray tasks.
+- A non-JSON frame is a `TtsError`.
+- A refused LLM request (e.g. 429) counts no tokens.
+- Forgiven IPs aren't kept in memory.
+- `MAX_SESSION_MINUTES` ≤ 0 is refused at startup.
+- The page only remembers a code that worked.
+
+Left as is, and documented:
+- **Proxies:** the wrong-code limit keys on the client IP, so behind a proxy without forwarded headers it is shared by everyone.
+- **Several workers:** the per-code and global limits are per process.
+- **An unverified assumption:** Sarvam sends one `final` per flush. Seen live for every flush tried; if it ever sent more, segments would shift.
+
+`uv run pytest` → 197 passed. Lint (`ruff --select F`): the 10 old findings only.

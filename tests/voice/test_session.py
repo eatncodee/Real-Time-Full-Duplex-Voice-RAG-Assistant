@@ -1138,3 +1138,115 @@ async def test_closing_the_room_mid_turn_leaves_no_caption_task_behind():
 
     assert session._captions == []
     assert unretrieved == []
+
+
+# --- Usage and the session time limit ----------------------------------------------------------------------
+
+
+async def test_a_turn_counts_its_stt_audio_and_tts_characters_and_logs_them(caplog):
+    import json
+    import logging
+
+    from app.services.usage import Meter
+
+    caplog.set_level(logging.INFO, logger="app.voice.session")
+    meter = Meter(None, "s", "tester", {"stt_seconds": 0.001})
+    bot = FakeBot()
+    synth = FakeSynthesizer()
+    synth.name = "sarvam"
+    session = VoiceSession(bot, synth, Recognizers("what is this"), repeat_back, meter=meter)
+    task = asyncio.create_task(session.run())
+    await bot.say(SPEECH + SILENCE_1S)
+    await bot.wait_for(lambda: bot.states().count("listening") == 2)
+    await stop(task)
+
+    summary = next(json.loads(r.getMessage().split(" ", 1)[1]) for r in caplog.records if r.getMessage().startswith("turn_summary "))
+    usage = summary["usage"]
+    # From speech start (with pre-roll) to the VAD's end of turn: most of the 1 s clip plus the silence window.
+    assert 0.5 < usage["stt_seconds"] < len(SPEECH + SILENCE_1S) / 32000
+    spoken = sum(len(t) for reply in synth.replies for t in reply.texts)
+    assert usage["tts_chars:sarvam"] == spoken  # greeting + answer
+    assert usage["cost_usd"] == round(usage["stt_seconds"] * 0.001, 6)
+
+
+async def test_past_its_time_limit_an_idle_session_says_goodbye_and_ends():
+    from app.voice.session import GOODBYE
+
+    bot = FakeBot()
+    synth = FakeSynthesizer()
+    session = VoiceSession(bot, synth, Recognizers(), repeat_back, max_duration_s=0.3)
+    task = asyncio.create_task(session.run())
+    await asyncio.wait_for(task, 3)
+
+    assert " ".join(synth.replies[-1].texts) == GOODBYE
+
+
+async def test_the_time_limit_never_cuts_off_a_turn_in_progress():
+    # Review finding: the first version fed the clip in milliseconds, so the limit never passed mid-speech.
+    from app.voice.session import GOODBYE
+
+    bot = FakeBot()
+    synth = FakeSynthesizer()
+    # The clip's speech runs from 1.06 s to its end at 5 s, fed in real time: the 2 s limit passes mid-turn.
+    session = VoiceSession(bot, synth, Recognizers("my question"), repeat_back, max_duration_s=2.0)
+    task = asyncio.create_task(session.run())
+    await bot.wait_for(lambda: bot.states().count("listening") == 1)
+    speaking = asyncio.create_task(say_in_real_time(bot, SPEECH + SILENCE_1S))
+    await asyncio.wait_for(task, 12)
+    await speaking
+
+    spoken = [" ".join(r.texts) for r in synth.replies]
+    assert spoken[1] == "You said: my question"  # answered in full
+    assert spoken[-1] == GOODBYE
+
+
+async def say_in_real_time(bot, pcm):
+    for i in range(0, len(pcm), FRAME):
+        if bot.on_audio:
+            await bot.on_audio(pcm[i : i + FRAME])
+        await asyncio.sleep(0.02)
+
+
+async def test_speech_that_never_ends_is_cut_off_after_the_grace(monkeypatch):
+    # Review finding: music or noise holding the VAD in "speaking" kept the session (and paid STT) going forever.
+    from app.voice import session as session_module
+    from app.voice.session import GOODBYE
+    from app.voice.vad.silero import VadEvent, VadEventType
+
+    monkeypatch.setattr(session_module, "TIME_LIMIT_GRACE_S", 0.3)
+    bot = FakeBot()
+    synth = FakeSynthesizer()
+    session = VoiceSession(bot, synth, Recognizers("x"), repeat_back, max_duration_s=0.2)
+    started = []
+
+    def never_ends(_pcm):
+        if not started:
+            started.append(True)
+            return [VadEvent(VadEventType.START, 0)]
+        return []
+
+    session._vad.process = never_ends
+    task = asyncio.create_task(session.run())
+    await bot.wait_for(lambda: bot.states().count("listening") == 1)
+    noise = asyncio.create_task(say_in_real_time(bot, SPEECH * 10))
+    await asyncio.wait_for(task, 3)
+    noise.cancel()
+
+    assert " ".join(synth.replies[-1].texts) == GOODBYE
+
+
+async def test_a_barge_in_after_the_deadline_is_answered_before_the_goodbye():
+    from app.voice.session import GOODBYE
+
+    bot = FakeBot(speedup=10)
+    synth = FakeSynthesizer()
+    session = VoiceSession(bot, synth, Recognizers("first", "the interruption"), answer_slowly, max_duration_s=0.4)
+    task = asyncio.create_task(session.run())
+    await bot.say(SPEECH + SILENCE_1S)
+    await bot.wait_for(lambda: bot.states().count("speaking") == 2)
+    await asyncio.sleep(0.5)  # past the limit, while the bot is still answering
+    await talk_over(bot, INTERRUPTION + SILENCE_1S)
+    await asyncio.wait_for(task, 8)
+
+    assert synth.replies[2].texts  # the interruption was answered
+    assert " ".join(synth.replies[-1].texts) == GOODBYE

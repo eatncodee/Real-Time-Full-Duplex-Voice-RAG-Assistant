@@ -17,6 +17,7 @@ Run:                    uv run python latency_tests/livekit_turn_check.py [wav] 
 
 import asyncio
 import json
+import os
 import sys
 import time
 import urllib.request
@@ -30,13 +31,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app.voice.brain import NO_ANSWER  # noqa: E402
 
 API = "http://localhost:8000"
+# POST /voice/session needs an invite code (INVITE_CODES in the server's .env).
+INVITE = {"X-Invite-Code": os.environ.get("VOICE_INVITE_CODE", "")}
 MIC_RATE = 16000
 BOT_RATE = 24000
 FRAME_MS = 20
 
 
 def start_session() -> dict:
-    request = urllib.request.Request(f"{API}/voice/session", method="POST")
+    request = urllib.request.Request(f"{API}/voice/session", method="POST", headers=INVITE)
     with urllib.request.urlopen(request, timeout=60) as response:
         return json.loads(response.read())
 

@@ -31,6 +31,8 @@ You speak in the browser. Your audio reaches the server over LiveKit (WebRTC) an
   - Your own words are searched while Gemini decides, so the result is often ready before it asks.
 - **Live captions.** Your words appear on the page every second or two while you're still speaking.
 - **Hindi and English.** Sarvam handles Hindi, English and code-mixed speech. Cartesia speaks Hindi answers without any language setting.
+- **Backup voice.** If Cartesia is down or out of credit, Sarvam Bulbul takes over, with the same key as speech-to-text.
+- **Invite-only, with limits and a spending cap.** Each person gets an invite code. There's one session at a time per code, a daily session limit, a maximum session length, and a daily spending cap. Every turn's usage and cost is recorded.
 - **No silent failures:**
   - Every external call has a time limit.
   - STT failing → "Sorry, I didn't catch that".
@@ -113,7 +115,8 @@ Everything except the LLM is now small. On a free-tier Gemini key, one LLM call 
 | LLM | Gemini 2.5 Flash through its OpenAI-compatible API, streamed, with tool calling |
 | Embeddings | `gemini-embedding-001` |
 | Vector DB | ChromaDB (local, persistent) |
-| Text-to-speech | Cartesia `sonic-3` WebSocket, `pcm_s16le` at 24 kHz |
+| Text-to-speech | Cartesia `sonic-3` WebSocket, `pcm_s16le` at 24 kHz; Sarvam `bulbul:v3` as the backup voice |
+| Usage and limits | SQLite (`usage.db`) |
 
 ---
 
@@ -128,19 +131,22 @@ Everything except the LLM is now small. On a free-tier Gemini key, one LLM call 
    - `Sarvam_key`
    - `Cartesia_key`
    - `LIVEKIT_URL`, `LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET`: from a LiveKit Cloud project (the free tier is enough)
+   - `INVITE_CODES`: `name:code` pairs, one per person. The voice page is closed without them.
+   - Optionally the limits, `DAILY_SPEND_CAP_USD`, and the `PRICE_*` values from each provider's pricing page. Unset prices count as 0.
 3. **Start:**
    ```bash
    uv run uvicorn app.main:app --port 8000
    ```
 4. **Add documents:** upload PDF or DOCX files with `POST /documents/upload-file`. The API docs are at `http://localhost:8000/docs`.
-5. **Talk:** open `http://localhost:8000/voice/livekit`, press **Start** and allow the microphone.
+5. **Talk:** open `http://localhost:8000/voice/livekit`, press **Start**, enter your invite code, and allow the microphone.
+6. **See what it cost:** `uv run python scripts/usage_report.py`
 
 **API**
 
 | Route | Purpose |
 |---|---|
 | `GET /voice/livekit` | The voice page |
-| `POST /voice/session` | Creates a LiveKit room, starts the bot in it, returns `{url, token, room}` |
+| `POST /voice/session` | Needs an `X-Invite-Code` header. Creates a LiveKit room, starts the bot in it, returns `{url, token, room}` |
 | `GET /voice/status` | Live voice sessions and asyncio tasks (to check that ended sessions leave nothing behind) |
 | `/documents/*` | Upload, list and delete documents |
 | `/chat/*` | Text chat over the same RAG |
@@ -154,7 +160,9 @@ uv run pytest                                  # unit and integration tests, wit
 uv run python scripts/mutation_check.py        # breaks each guarded behaviour; every line must say CAUGHT
 ```
 
-Live checks against the real services (they use API credit; most need the server running):
+Tests never reach the network: `tests/conftest.py` fails any test that tries.
+
+Live checks against the real services. They use API credit, most need the server running, and they read the invite code from `VOICE_INVITE_CODE` (the cleanup check takes one code per user from `VOICE_INVITE_CODES`):
 
 ```bash
 uv run python latency_tests/livekit_turn_check.py latency_tests/golden_test.wav 2   # full spoken turns
@@ -191,18 +199,21 @@ app/
 │   ├── rag.py                 # search tool definition and search_documents
 │   ├── embedding.py           # Gemini embeddings
 │   ├── file_process.py        # PDF/DOCX text extraction and chunking
-│   └── fillers.py             # lines spoken while searching
+│   ├── fillers.py             # lines spoken while searching
+│   └── usage.py               # usage, prices, SQLite store, spending
 └── voice/
     ├── livekit_bot.py         # media layer: room, mic in, audio out, text-stream topics
     ├── session.py             # turn loop: listen, answer, speak, barge-in, spoken failures
     ├── brain.py               # per-session history around stream_answer
     ├── vad/silero.py          # Silero VAD (ONNX)
     ├── stt/sarvam_stream.py   # Sarvam streaming STT
-    ├── tts/cartesia_stream.py # Cartesia streaming TTS
+    ├── tts/                   # Cartesia streaming TTS, Sarvam backup voice, the fallback between them
+    ├── access.py              # invite codes, wrong-code limit per IP
     ├── text/                  # sentence chunker, TTS text cleaning
     └── fakes.py               # fake STT/TTS for tests
 docs/                          # plan, design, progress and measurements
 latency_tests/                 # live checks and benchmarks
 scripts/mutation_check.py      # checks that the tests catch broken behaviour
+scripts/usage_report.py        # usage and cost per day and invitee
 tests/                         # pytest suite
 ```
