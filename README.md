@@ -7,17 +7,6 @@ You speak in the browser. Your audio reaches the server over LiveKit (WebRTC) an
 
 ---
 
-## 🎥 Demo
-
-> Recorded with the earlier WebSocket version; the pipeline below replaced it.
-
-![Project Demo](app/demo/GIF_demo.gif)
-
-<video src="https://github.com/user-attachments/assets/3807d2d7-48f9-44b1-bc6a-f7366b1ec7a0" width="100%" controls>
-</video>
-
----
-
 ## ✨ What it does
 
 - **Streaming end to end.** No stage waits for the whole of the previous one:
