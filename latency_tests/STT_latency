@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# Benchmarks the old batch STT (app/services/STT.py), removed in Phase 7. Run it on a checkout from before
+# that (e.g. commit f4e850c); the streaming STT has latency_tests/stt_stream_latency.py.
 
 import os
 import sys

@@ -1,21 +1,25 @@
+from collections.abc import AsyncIterator
+from contextlib import aclosing
+
 from openai import AsyncOpenAI
 from app.config import settings
-from app.database import get_collection
-from app.services.embedding import create_embedding
 from app.services.rag import search_tool, search_documents
+from app.voice.events import Searching
 import json
 import asyncio
+import re
+import logging
+import time
+
+log = logging.getLogger(__name__)
 
 client = AsyncOpenAI(
     api_key=settings.OPENAI_API_KEY,
     base_url="https://generativelanguage.googleapis.com/v1beta/openai/"
 )
 
-async def stream_rag_response(user_message: str,conversation_history: list | None = None,websocket = None , text_chunk_callback= None):
-    if conversation_history is None:
-        conversation_history = []
-    
-    system_instruction = """You are a helpful AI assistant with access to a company knowledge base.
+
+SYSTEM_INSTRUCTION = """You are a helpful AI assistant with access to a company knowledge base.
 IMPORTANT: You have TWO capabilities:
 1. GENERAL KNOWLEDGE - Answer from your training:
    ✓ Math, science, history, geography
@@ -27,148 +31,202 @@ IMPORTANT: You have TWO capabilities:
    ✓ Document content
 RULE: Answer directly if it's general knowledge. Only search for specific document/company info.
 """
-    openai_messages = [{"role": "system", "content": system_instruction}] + conversation_history
 
+
+EMPTY_ANSWER_ATTEMPTS = 2
+# The OpenAI client waits up to 600 s by default. Free-tier Gemini took up to ~6 s for a first chunk in our
+# measurements (docs/progress.md, Phase 4), so 10 s means it is stuck; the voice brain then apologises.
+FIRST_CHUNK_TIMEOUT_S = 10.0
+STALL_TIMEOUT_S = 10.0
+
+
+class LlmTimeout(Exception):
+    pass
+
+
+# A head-start search on the user's own words is reused for the model's query when this share of the query's
+# content words appear in the user's words. A follow-up like "what about his projects?" becomes a query with a
+# name in it that the user never said, so it falls below this and is searched as the model wrote it.
+REUSE_MIN_OVERLAP = 0.6
+_STOPWORDS = frozenset(
+    "a an the of in on at to for from by with about and or is are was were be been what which who whom whose "
+    "how when where why do does did can could tell me my his her their its this that these those s "
+    # Hindi: Sarvam writes Hindi speech in Devanagari.
+    "की का के है हैं था थी क्या में से को ने और या कौन कैसे कब कहाँ कितना कितने उसका उसकी उसके उसने मेरा मेरी "
+    "मेरे ये यह वह वो इस उस पर भी तो".split()
+)
+
+
+def _content_words(text: str) -> set[str]:
+    # \w alone splits Devanagari words at vowel signs and virama (Unicode category M) into single letters.
+    return {w for w in re.findall(r"[\w\u0900-\u097F]+", text.lower()) if w not in _STOPWORDS}
+
+
+def close_enough(query: str, said: str) -> bool:
+    words = _content_words(query)
+    return bool(words) and len(words & _content_words(said)) / len(words) >= REUSE_MIN_OVERLAP
+
+
+async def _stream(**request) -> AsyncIterator:
+    """client.chat.completions.create(stream=True) with a timeout on the first chunk and between chunks.
+
+    Closes the HTTP response however it ends, including when the caller stops early (barge-in), so the
+    connection isn't left streaming until garbage collection.
+    """
+    response = None
+    first = True
+    loop = asyncio.get_running_loop()
+    first_deadline = loop.time() + FIRST_CHUNK_TIMEOUT_S  # one limit across the request and the first chunk
     try:
-        if websocket:
-            await websocket.send_json({
-                "type": "status",
-                "message": "Processing your question..."
-            })
-        
-        response = await client.chat.completions.create(
+        response = await asyncio.wait_for(client.chat.completions.create(**request), FIRST_CHUNK_TIMEOUT_S)
+        chunks = aiter(response)
+        while True:
+            try:
+                limit = max(0.0, first_deadline - loop.time()) if first else STALL_TIMEOUT_S
+                chunk = await asyncio.wait_for(anext(chunks), limit)
+            except StopAsyncIteration:
+                return
+            first = False
+            yield chunk
+    except TimeoutError:
+        raise LlmTimeout(f"no first LLM chunk within {FIRST_CHUNK_TIMEOUT_S:.0f} s" if first else f"LLM stream stalled for {STALL_TIMEOUT_S:.0f} s") from None
+    finally:
+        close = getattr(response, "close", None)
+        if close:
+            await close()
+
+
+async def stream_answer(
+    history: list,
+    *,
+    system: str = SYSTEM_INSTRUCTION,
+    reasoning_effort: str | None = None,
+    head_start: str | None = None,
+) -> AsyncIterator[str | Searching]:
+    """Streams the answer to the conversation in `history` as text deltas.
+
+    If the model calls search_documents, yields Searching, runs every search concurrently, appends the
+    tool-call and tool messages to `history`, and streams the follow-up answer. The caller appends the
+    final assistant message.
+
+    `head_start` (the user's words) is searched while the first call runs; a tool query close to it reuses
+    that result instead of waiting for a new search.
+    """
+    extra = {"reasoning_effort": reasoning_effort} if reasoning_effort else {}
+    function_calls = []
+    early = asyncio.create_task(asyncio.to_thread(search_documents, head_start)) if head_start else None
+    try:
+        async with aclosing(_answer(history, system, extra, function_calls, early, head_start)) as answer:
+            async for event in answer:
+                yield event
+    finally:
+        if early and not early.done():
+            early.cancel()  # the thread finishes its search anyway; only the wait is dropped
+        if early:
+            await asyncio.gather(early, return_exceptions=True)
+
+
+async def _search(query: str, early: asyncio.Task | None, head_start: str | None) -> tuple[str, bool]:
+    """The results for `query`, and whether they came from the head start."""
+    if early and close_enough(query, head_start):
+        try:
+            return await early, True
+        except Exception:  # noqa: BLE001 - fall back to searching the query itself
+            log.warning("head-start search failed; searching %r", query, exc_info=True)
+    return await asyncio.to_thread(search_documents, query), False
+
+
+async def _answer(history, system, extra, function_calls, early, head_start) -> AsyncIterator[str | Searching]:
+    # Gemini now and then streams nothing but a "stop" (docs/progress.md, Phase 4). Ask once more when a call
+    # produced neither text nor a tool call; with nothing yielded yet, the retry can't repeat any text.
+    for attempt in range(EMPTY_ANSWER_ATTEMPTS):
+        wrote = False
+        started = time.perf_counter()
+        response = _stream(
             model=settings.CHAT_MODEL,
-            messages=openai_messages,
+            messages=[{"role": "system", "content": system}] + history,
             tools=[search_tool],
             tool_choice="auto",
             temperature=0.7,
-            stream=True
+            stream=True,
+            **extra,
         )
-        
-        function_calls = []
-        full_answer = ""
-        used_rag = False
-        current_tool_call = None
-        tool_call_args = ""
-        
-        async for chunk in response:
-            delta = chunk.choices[0].delta if chunk.choices else None
-            if not delta:
-                continue
+        # aclosing: a consumer that stops early (barge-in) must close the HTTP stream now, not at GC.
+        async with aclosing(response):
+            async for chunk in response:
+                delta = chunk.choices[0].delta if chunk.choices else None
+                if not delta:
+                    continue
+                if delta.tool_calls:
+                    for tc in delta.tool_calls:
+                        # A delta with a name starts a new call (Gemini sends index=None, so index can't key them);
+                        # argument-only deltas continue the latest one.
+                        if tc.function and tc.function.name:
+                            function_calls.append({
+                                "id": tc.id,
+                                "name": tc.function.name,
+                                "arguments": "",
+                                # Gemini returns a thought signature here and expects it back with the tool call.
+                                "extra_content": getattr(tc, "extra_content", None),
+                            })
+                        if tc.function and tc.function.arguments and function_calls:
+                            function_calls[-1]["arguments"] += tc.function.arguments
+                if delta.content:
+                    wrote = True
+                    yield delta.content
+        log.info("LLM call 1: %.0f ms (%s)", (time.perf_counter() - started) * 1000, "tool call" if function_calls else "text" if wrote else "empty")
+        if wrote or function_calls:
+            break
+        log.warning("Gemini sent an empty answer (attempt %d)", attempt + 1)
 
-            if delta.tool_calls:
-                for tc in delta.tool_calls:
-                    if tc.function and tc.function.name:
-                        current_tool_call = {
-                            "id": tc.id,
-                            "name": tc.function.name,
-                            "arguments": ""
-                        }
-                        tool_call_args = ""
-                    if tc.function and tc.function.arguments:
-                        tool_call_args += tc.function.arguments
-                        if current_tool_call:
-                            current_tool_call["arguments"] = tool_call_args
-            
-            if delta.content:
-                full_answer += delta.content
-                if websocket:
-                    await websocket.send_json({"type": "answer", "chunk": delta.content})
-                if text_chunk_callback:
-                    await text_chunk_callback(delta.content)
+    # Calls are collected without looking at finish_reason: Gemini ends a tool call with "stop", not "tool_calls".
+    function_calls = [fc for fc in function_calls if fc["name"] == "search_documents"]
+    if not function_calls:
+        return
 
-            
-            # Check finish reason
-            if chunk.choices[0].finish_reason == "tool_calls" and current_tool_call:
-                function_calls.append(current_tool_call)
-                current_tool_call = None
-                tool_call_args = ""
+    queries = [(json.loads(fc["arguments"]) if fc["arguments"] else {}).get("query", "") for fc in function_calls]
+    yield Searching(queries)
+    started = time.perf_counter()
+    searched = await asyncio.gather(*(_search(q, early, head_start) for q in queries))
+    results = [r for r, _ in searched]
+    reused = sum(1 for _, from_head_start in searched if from_head_start)
+    log.info("search: %.0f ms for %d queries (%d from the head start)", (time.perf_counter() - started) * 1000, len(queries), reused)
 
-        answer = full_answer
-        
-        if function_calls:
-            used_rag = True
-            
-            if websocket:
-                await websocket.send_json({
-                    "type": "status",
-                    "message": "🔍 Searching documents..."
-                })
+    # One assistant message carries every call, then one tool message answers each.
+    tool_calls = []
+    for fc in function_calls:
+        tool_call = {
+            "id": fc["id"],
+            "type": "function",
+            "function": {"name": fc["name"], "arguments": fc["arguments"] or "{}"},
+        }
+        if fc.get("extra_content"):
+            tool_call["extra_content"] = fc["extra_content"]
+        tool_calls.append(tool_call)
+    history.append({"role": "assistant", "content": None, "tool_calls": tool_calls})
+    for fc, search_results in zip(function_calls, results):
+        history.append({"role": "tool", "tool_call_id": fc["id"], "content": f"Search Results: {search_results}"})
 
-            for fc in function_calls:
-                if fc["name"] == "search_documents":
-                    args = json.loads(fc["arguments"]) if fc["arguments"] else {}
-                    query = args.get("query", "")
-                    search_results = await asyncio.to_thread(search_documents, query)
-                
-                    conversation_history.append({
-                        "role": "assistant",
-                        "content": f"I searched the knowledge base for '{query}'."
-                    })
-                    conversation_history.append({
-                        "role": "system",
-                        "content": f"Search Results: {search_results}"
-                    })
-
-            if websocket:
-                await websocket.send_json({
-                    "type": "status",
-                    "message": "✨ Generating answer..."
-                })
-            final_messages = [{"role": "system", "content": system_instruction}] + conversation_history
-
-            response_stream = await client.chat.completions.create(
-                model=settings.CHAT_MODEL,
-                messages=final_messages,
-                temperature=0.7,
-                stream=True
-            )
-            
-            full_answer = ""
+    for attempt in range(EMPTY_ANSWER_ATTEMPTS):
+        wrote = False
+        started = time.perf_counter()
+        response_stream = _stream(
+            model=settings.CHAT_MODEL,
+            messages=[{"role": "system", "content": system}] + history,
+            temperature=0.7,
+            stream=True,
+            **extra,
+        )
+        first_chunk_logged = False
+        async with aclosing(response_stream):
             async for chunk in response_stream:
+                if not first_chunk_logged:
+                    first_chunk_logged = True
+                    log.info("LLM call 2: first chunk after %.0f ms", (time.perf_counter() - started) * 1000)
                 delta = chunk.choices[0].delta if chunk.choices else None
                 if delta and delta.content:
-                    full_answer += delta.content
-                    
-                    if websocket:
-                        await websocket.send_json({
-                            "type": "answer",
-                            "chunk": delta.content
-                        })
-                    if text_chunk_callback:
-                        await text_chunk_callback(delta.content)
-            
-            answer = full_answer
-        
-        conversation_history.append({
-            "role": "assistant",
-            "content": answer
-        })
-        
-        if websocket:
-            await websocket.send_json({
-                "type": "done",
-                "used_rag": used_rag,
-                "conversation_history": conversation_history
-            })
-        
-        return {
-            "answer": answer,
-            "used_rag": used_rag,
-            "conversation_history": conversation_history
-        }
-    
-    except Exception as e:
-        error_message = f"Error: {str(e)}"
-        
-        if websocket:
-            await websocket.send_json({
-                "type": "error",
-                "message": error_message
-            })
-        
-        return {
-            "answer": error_message,
-            "used_rag": False,
-            "error": str(e)
-        }
+                    wrote = True
+                    yield delta.content
+        if wrote:
+            break
+        log.warning("Gemini sent an empty answer after the search (attempt %d)", attempt + 1)
