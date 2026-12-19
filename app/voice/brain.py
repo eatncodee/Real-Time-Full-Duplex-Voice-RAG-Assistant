@@ -35,11 +35,12 @@ MAX_TURNS = 10
 
 
 class Brain:
-    def __init__(self, *, reasoning_effort: str | None = REASONING_EFFORT, max_turns: int = MAX_TURNS):
+    def __init__(self, *, reasoning_effort: str | None = REASONING_EFFORT, max_turns: int = MAX_TURNS, meter=None):
         if max_turns < 1:
             raise ValueError("max_turns must be at least 1 (the current turn)")
         self.reasoning_effort = reasoning_effort
         self.max_turns = max_turns
+        self.meter = meter
         self.history: list[dict] = []
 
     async def respond(self, text: str) -> AsyncIterator[str | Searching]:
@@ -51,7 +52,7 @@ class Brain:
         try:
             try:
                 answer = stream_answer(
-                    self.history, system=VOICE_SYSTEM, reasoning_effort=self.reasoning_effort, head_start=text
+                    self.history, system=VOICE_SYSTEM, reasoning_effort=self.reasoning_effort, head_start=text, meter=self.meter
                 )
                 # aclosing: when the reply is dropped (barge-in) the LLM request must stop now, not at GC.
                 async with aclosing(answer):

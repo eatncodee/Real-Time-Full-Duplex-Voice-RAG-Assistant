@@ -229,6 +229,42 @@ Every external call has a time limit, and no failure ends in silence.
 
 **One voice path.** The old `/ws/voice/{userId}` route, `voice.html`, the RMS `VAD.py`, the batch `STT.py` and the `stream_rag_response` wrapper are gone. The voice page is `/voice/livekit`. The wrapper's tool-call tests now call `stream_answer` directly. `latency_tests/baseline_ws_latency.py` (the "before" numbers) only runs on a checkout from before Phase 7.
 
+## Backup voice, access, limits and costs (Phase 8)
+
+**Backup voice.** `FallbackSynthesizer` (`app/voice/tts/fallback.py`) speaks with Cartesia when it connects, and otherwise with Sarvam Bulbul v3 (`app/voice/tts/sarvam_stream.py`, the same Sarvam key as STT).
+- After a failed reply, the session's reconnect tries the other provider first. A provider that accepts connections but fails every reply is then not picked turn after turn.
+- Sarvam answers each flushed sentence with its audio, then one `final` event. That is how audio is matched to its sentence for "what was heard".
+- Sarvam has no per-reply cancel, so a cancelled reply drops its socket and the next one reconnects (~285 ms).
+- Live: Cartesia refused with HTTP 402, Sarvam took over in ~280–360 ms, and whole sessions were spoken by it.
+
+**Access.**
+- `POST /voice/session` needs an `X-Invite-Code` header matching one of `INVITE_CODES` (`name:code` pairs, codes at least 12 characters, compared in constant time).
+- With no codes set, the voice API is closed (503).
+- 10 wrong codes from one IP in 10 minutes → 429 with `Retry-After`.
+- Access is checked before anything that reveals the setup.
+- The page asks for the code once and keeps it in the browser.
+
+**Limits** (all in `.env`):
+
+| Setting | Default | What happens at the limit |
+|---|---|---|
+| one running session per code | — | 429 "already have a voice session" (the room is reserved before connecting, so two simultaneous requests can't both pass) |
+| `SESSIONS_PER_DAY_PER_INVITE` | 20 | 429 until midnight UTC |
+| `MAX_SESSION_MINUTES` | 10 | the bot says goodbye at the next turn boundary, or while waiting for speech; a turn in progress is never cut |
+| `DAILY_SPEND_CAP_USD` | none | new sessions get 429; running ones finish |
+| `MAX_SESSIONS` (code) | 5 | 429 |
+
+**Costs.** `app/services/usage.py` counts usage in provider units and prices it with `PRICE_*` from `.env`. Prices are not built in: they change, and a stale built-in price would make the cap wrong. An unset price counts as 0, with a warning at startup. What is counted:
+- STT seconds sent, including resends after a reconnect.
+- TTS characters, per provider.
+- LLM tokens: Gemini's running total from its last chunk (`stream_options.include_usage`). A call stopped before its first chunk is estimated at 4 characters a token.
+- Embedding tokens: estimated at 4 characters a token.
+- LiveKit participant-minutes: 2 × the session length.
+
+Usage is written to SQLite (`USAGE_DB_PATH`, default `./usage.db`) once per turn and at session end. It appears in `turn_summary` as `usage`. `scripts/usage_report.py` prints totals per day and invitee, and today's totals by kind.
+
+Live, one session with illustrative prices: 10.9 s STT, 126 Sarvam characters, 36 embedding tokens, 235 LLM input tokens, 1.06 LiveKit participant-minutes. After a restart with a lower cap, new sessions got 429.
+
 ## Running the checks
 
 ```
@@ -236,12 +272,13 @@ uv run pytest                                                   # all unit/contr
 uv run python latency_tests/stt_stream_latency.py [wav] [frame_ms] [model]
 uv run python latency_tests/tts_stream_latency.py [out.wav]
 uv run python latency_tests/brain_latency.py [runs] [efforts]           # Gemini + search, no audio (mind the 15/min quota)
-uv run uvicorn app.main:app --port 8000 && uv run python latency_tests/livekit_turn_check.py [wav] [turns] [expect]
+uv run uvicorn app.main:app --port 8000 && VOICE_INVITE_CODE=… uv run python latency_tests/livekit_turn_check.py [wav] [turns] [expect]
 uv run python latency_tests/livekit_barge_in_check.py [question.wav] [interruption.wav]   # server running
 uv run python latency_tests/livekit_cleanup_check.py [N]                                    # server running
 uv run python latency_tests/livekit_tts_drop_check.py                                       # runs its own session
 uv run python scripts/mutation_check.py                                                     # every line must be CAUGHT
 uv run python latency_tests/head_start_latency.py [runs]                                    # Gemini only, no audio
+uv run python scripts/usage_report.py [days]                                                # usage and cost
 uv run uvicorn app.main:app --port 8000 && uv run python latency_tests/baseline_ws_latency.py [wav] [runs]
 ```
 The latency scripts call the real Sarvam/Cartesia/Gemini APIs with the keys in `.env`.

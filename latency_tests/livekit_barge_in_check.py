@@ -14,6 +14,7 @@ Run:                    uv run python latency_tests/livekit_barge_in_check.py [q
 
 import asyncio
 import json
+import os
 import sys
 import time
 import urllib.request
@@ -27,6 +28,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app.services.fillers import FILLERS  # noqa: E402
 
 API = "http://localhost:8000"
+# POST /voice/session needs an invite code (INVITE_CODES in the server's .env).
+INVITE = {"X-Invite-Code": os.environ.get("VOICE_INVITE_CODE", "")}
 MIC_RATE = 16000
 BOT_RATE = 24000
 FRAME_MS = 20
@@ -51,7 +54,7 @@ async def main() -> None:
     question = load(Path(sys.argv[1]) if len(sys.argv) > 1 else here / "golden_test.wav")
     interruption = load(Path(sys.argv[2]) if len(sys.argv) > 2 else here / "golden_test_short.wav")
 
-    request = urllib.request.Request(f"{API}/voice/session", method="POST")
+    request = urllib.request.Request(f"{API}/voice/session", method="POST", headers=INVITE)
     session = await asyncio.to_thread(lambda: json.loads(urllib.request.urlopen(request, timeout=60).read()))
 
     room = rtc.Room()

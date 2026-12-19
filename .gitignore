@@ -30,3 +30,6 @@ Thumbs.db
 *.pdf
 *.docx
 data/
+
+# Usage and spending per session (app/services/usage.py)
+usage.db

@@ -402,3 +402,63 @@ async def test_an_answer_without_a_search_does_not_wait_for_the_head_start(monke
     assert await anext(reply) == "Paris."
     await reply.aclose()
     assert time.perf_counter() - started < 0.3
+
+
+# --- Usage: LLM tokens and embedding searches ---------------------------------------------------------------
+
+
+def with_usage(c, prompt, completion):
+    c.usage = NS(prompt_tokens=prompt, completion_tokens=completion)
+    return c
+
+
+async def test_llm_tokens_are_counted_from_the_last_running_total(monkeypatch):
+    from app.services.usage import Meter
+
+    llm = FakeLLM(monkeypatch, [with_usage(chunk("Paris "), 20, 1), with_usage(chunk("it is."), 20, 3)])
+    monkeypatch.setattr(streaming, "search_documents", lambda q: "doc")
+    meter = Meter(None, "s", "tester", {})
+    assert await collect(Brain(meter=meter), "capital of France?") == ["Paris ", "it is."]
+
+    used = meter.flush()
+    assert used["llm_input_tokens"] == 20 and used["llm_output_tokens"] == 3  # not 40 and 4
+    assert llm.calls[0]["stream_options"] == {"include_usage": True}
+
+
+async def test_document_searches_count_their_embedding_tokens(monkeypatch):
+    from app.services.usage import Meter
+
+    monkeypatch.setattr(streaming, "search_documents", lambda q: "doc")
+
+    async def embedding_tokens(query, question):
+        # Slow, like Gemini: the head start is under way before the model decides (a search cancelled before
+        # its thread starts makes no request, and correctly counts nothing).
+        SlowLLM(monkeypatch, [chunk(tool_calls=[tool_call(query)])], [chunk("Answer.")])
+        meter = Meter(None, "s", "tester", {})
+        await collect(Brain(meter=meter), question)
+        return meter.flush()["embedding_tokens"]
+
+    # Reused head start: one embedding, of the user's words (~4 characters a token).
+    assert await embedding_tokens("Rudraksh education", "What is Rudraksh's education?") == 29 / 4
+    # A query the head start doesn't cover is searched too: both are counted.
+    assert await embedding_tokens("Rudraksh projects", "what about his projects?") == (24 + 17) / 4
+
+
+async def test_without_a_meter_nothing_extra_is_requested(monkeypatch):
+    llm = FakeLLM(monkeypatch, [chunk("Hi.")])
+    monkeypatch.setattr(streaming, "search_documents", lambda q: "doc")
+    await collect(Brain(), "hi")
+    assert "stream_options" not in llm.calls[0]
+
+
+async def test_a_request_that_was_refused_counts_no_tokens(monkeypatch):
+    # Review finding: a 429 from create() was still counted at the estimated prompt size.
+    from app.services.usage import Meter
+
+    async def refused(**kwargs):
+        raise RuntimeError("429 quota exceeded")
+
+    monkeypatch.setattr(streaming.client.chat.completions, "create", refused)
+    meter = Meter(None, "s", "tester", {})
+    await collect(Brain(meter=meter), "hi")
+    assert "llm_input_tokens" not in meter.flush()
