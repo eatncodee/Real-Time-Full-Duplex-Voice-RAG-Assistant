@@ -62,6 +62,21 @@ Everything except Gemini is now small. Gemini's free tier swings 0.9–8.7 s per
 
 ---
 
+## Short versions (140–180 characters each, ready to paste)
+
+**AI resume**
+- Built a real-time full-duplex voice RAG assistant on LiveKit WebRTC (Silero VAD, Sarvam STT, Gemini tool-calling RAG, Cartesia TTS), cutting first response from 5.3s to 3.2s
+- Cut end-of-turn transcript latency 93% (550ms to 35ms) with live captions by replacing batch STT with streaming Sarvam STT, Silero VAD and a race-free flush protocol
+- Built barge-in that stops speech 0.53-0.8s after a user interrupts, cancelling LLM/TTS streams and keeping only heard sentences in history, via a playback-time VAD
+- Removed the retrieval wait on 5 of 8 document questions (686ms to 0ms, live A/B) by running a speculative vector search in parallel with Gemini's tool-call decision
+
+**SDE resume**
+- Survived a live TTS outage (HTTP 402) with ~300ms failover to a backup voice, plus call deadlines, socket reconnects and spoken errors, cutting dead air from 11s to 10ms
+- Secured a pay-per-use voice API with invite-code auth, per-IP lockout, race-proof session limits and a daily USD cap, metering per-turn cost of 5 paid APIs in SQLite
+- Verified a concurrent asyncio pipeline with 197 tests on fake WebSocket providers and a mutation check (16/16 caught), adding a regression test for every review bug
+
+The long versions below carry the full XYZ and STAR breakdown.
+
 ## 4. AI Engineer resume (4 bullets)
 
 Each bullet follows XYZ: **accomplished X, as measured by Y, by doing Z**. The STAR version sits under each one, for the interview.
